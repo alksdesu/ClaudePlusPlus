@@ -65,7 +65,7 @@ Fast Mode wrapper 支持官方 API key 和自定义网关的 Token 认证，默�
 
 ## 构建
 
-需要 Node.js 和 Rust stable。
+需要 Node.js 20 或更高版本和 Rust stable。Windows 默认 MSVC 工具链还需要 Visual Studio Build Tools 的「使用 C++ 的桌面开发」及 Windows SDK。可在微软安装器中导入仓库根目录的 [`.vsconfig`](.vsconfig)，选中本项目需要的 MSVC x64/x86 和 Windows 11 SDK 组件；只安装 Visual Studio Installer 本身还不能编译。
 
 ```bash
 npm install
@@ -73,6 +73,12 @@ npx tauri build
 ```
 
 出包要用 `npx tauri build`，直接 `cargo build` 出的 exe 会去连开发服务器，打开是空白页。测试用 `npm run check`、`npm run test:ui` 和 `cd src-tauri && cargo test`。
+
+## Windows 18.x 适配
+
+0.5.13 支持新版 `%LOCALAPPDATA%\Claude-Data\claude_<包发布者>\` 数据目录，同时保留旧版 `Claude-3p` / `Claude` 的发现与还原。会话扫描、存储归一、Fast wrapper、提示词屏蔽共用目录发现；守护线程也会接入运行后新出现的目录。
+
+已针对本机 Desktop `18.35363.0.0`、内置 CLI `2.1.335` 验证原生功能组合、ASAR 完整性和提示词覆写。新版预热函数及共享模块导出按结构识别，组织策略和 launcher 检查保留。详细验证步骤见 [Windows 兼容性验证](docs/windows-compatibility.md)。
 
 ## 免责
 

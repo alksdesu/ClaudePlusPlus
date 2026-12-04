@@ -7,16 +7,16 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Command lines of every running claude.exe that is a Desktop app process
-/// (executable under WindowsApps or an explicit --user-data-dir), excluding
-/// the npm claude-code CLI which shares the binary name.
+/// Command lines of every running claude.exe or claude-real.exe Desktop process
+/// (WindowsApps, a packaged profile's bundled CLI, or --user-data-dir),
+/// excluding the npm claude-code CLI which shares the binary name.
 #[cfg(windows)]
 pub fn desktop_command_lines() -> Vec<String> {
     let mut cmd = Command::new("powershell");
     cmd.args([
         "-NoProfile",
         "-Command",
-        "Get-CimInstance Win32_Process -Filter \"Name='claude.exe'\" | ForEach-Object { $_.CommandLine }",
+        "Get-CimInstance Win32_Process -Filter \"Name='claude.exe' OR Name='claude-real.exe'\" | ForEach-Object { $_.CommandLine }",
     ]);
     cmd.creation_flags(CREATE_NO_WINDOW);
     collect_lines(cmd)
@@ -85,7 +85,15 @@ fn is_desktop_command_line(line: &str) -> bool {
     if lower.contains("\\npm\\") || lower.contains("node_modules") {
         return false;
     }
-    lower.contains("windowsapps\\claude") || lower.contains("--user-data-dir")
+    let exe = if let Some(quoted) = lower.strip_prefix('"') {
+        quoted.split('"').next().unwrap_or("")
+    } else {
+        lower.split_whitespace().next().unwrap_or("")
+    };
+    let bundled = exe.contains("\\claude-data\\claude_")
+        && exe.contains("\\claude-code\\")
+        && (exe.ends_with("\\claude.exe") || exe.ends_with("\\claude-real.exe"));
+    lower.contains("windowsapps\\claude") || lower.contains("--user-data-dir") || bundled
 }
 
 /// 自身可执行路径，小写缓存一份供逐行比对
@@ -211,6 +219,68 @@ mod tests {
         assert!(is_desktop_command_line(
             r#""C:\Program Files\WindowsApps\Claude_1.25927.0.0_x64__p\app\claude.exe""#
         ));
+    }
+
+    #[test]
+    fn packaged_bundled_cli_keeps_its_profile_busy() {
+        let root = PathBuf::from(r"C:\Users\x\AppData\Local\Claude-Data\claude_pzs8sxrjxfjjc");
+        for exe in ["claude.exe", "claude-real.exe"] {
+            let line = format!(r#""{}\claude-code\2.1.335\b4d854cb6e07\{}" --print"#, root.display(), exe);
+            assert!(is_desktop_command_line(&line));
+            assert!(desktop_running_for(&root, &[line]));
+        }
+        assert!(!is_desktop_command_line(r#""C:\tools\claude.exe" "C:\Users\x\AppData\Local\Claude-Data\claude_pzs8sxrjxfjjc\claude-code\2.1.335\claude.exe""#));
+    }
+
+    #[test]
+    fn desktop_enumeration_finds_both_bundled_process_names() {
+        struct Children(Vec<std::process::Child>);
+        impl Drop for Children {
+            fn drop(&mut self) {
+                for child in &mut self.0 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Claude-Data").join("claude_testpublisher");
+        let build = root.join("claude-code").join("2.1.335").join("test");
+        std::fs::create_dir_all(&build).unwrap();
+        let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32").join("ping.exe");
+        let mut children = Children(Vec::new());
+        let mut executables = Vec::new();
+        for name in ["claude.exe", "claude-real.exe"] {
+            let exe = build.join(name);
+            std::fs::copy(&ping, &exe).unwrap();
+            children.0.push(Command::new(&exe)
+                .args(["-t", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn().unwrap());
+            executables.push(exe);
+        }
+
+        for (child, exe) in children.0.iter_mut().zip(&executables) {
+            assert!(child.try_wait().unwrap().is_none(),
+                "process fixture exited before enumeration: {}", exe.display());
+        }
+
+        // Exercise the actual CIM query, not just the command-line classifier.
+        let lines = desktop_command_lines();
+        for (child, exe) in children.0.iter_mut().zip(&executables) {
+            assert!(child.try_wait().unwrap().is_none(),
+                "process fixture exited during enumeration: {}", exe.display());
+        }
+        for exe in executables {
+            let path = exe.to_string_lossy().to_lowercase();
+            assert!(lines.iter().any(|line| line.to_lowercase().contains(&path)),
+                "CIM enumeration missed {}", exe.display());
+        }
+        assert!(desktop_running_for(&root, &lines));
     }
 
     #[test]

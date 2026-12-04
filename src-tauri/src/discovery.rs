@@ -102,14 +102,34 @@ pub fn decode_ant_did(root: &Path) -> Option<String> {
 }
 
 pub fn default_roots() -> Vec<UserDataRoot> {
+    roots_at(dirs::data_local_dir().as_deref(), dirs::data_dir().as_deref())
+}
+
+fn roots_at(local: Option<&Path>, roaming: Option<&Path>) -> Vec<UserDataRoot> {
     let mut roots = Vec::new();
-    let candidates = [
-        ("Claude-3p", dirs::data_local_dir().map(|d| d.join("Claude-3p"))),
-        ("Claude", dirs::data_dir().map(|d| d.join("Claude"))),
-    ];
+    let mut candidates = Vec::new();
+    // Modern Windows Desktop keeps each package family's profile outside AppX virtualization.
+    #[cfg(windows)]
+    if let Some(local) = local {
+        let parent = local.join("Claude-Data");
+        let mut profiles: Vec<_> = fs::read_dir(parent).ok().into_iter().flatten().flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase().starts_with("claude_"))
+            .map(|entry| (format!("Claude-Data/{}", entry.file_name().to_string_lossy()), Some(entry.path())))
+            .collect();
+        profiles.sort_by(|a, b| a.0.cmp(&b.0));
+        candidates.extend(profiles);
+    }
+    candidates.extend([
+        ("Claude-3p".into(), local.map(|d| d.join("Claude-3p"))),
+        ("Claude".into(), roaming.map(|d| d.join("Claude"))),
+    ]);
     for (label, path) in candidates {
         let Some(path) = path else { continue };
-        if path.is_dir() {
+        if path.is_dir() && !roots.iter().any(|root: &UserDataRoot| {
+            fs::canonicalize(&root.path).ok().zip(fs::canonicalize(&path).ok())
+                .is_some_and(|(existing, candidate)| existing == candidate)
+        }) {
             let ant_did = decode_ant_did(&path);
             roots.push(UserDataRoot {
                 label: label.to_string(),
@@ -550,6 +570,23 @@ pub fn scan_all() -> DiscoveryReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn discovers_packaged_profiles_alongside_legacy_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("Local");
+        let roaming = dir.path().join("Roaming");
+        for path in [local.join("Claude-Data/claude_pzs8sxrjxfjjc"),
+            local.join("Claude-Data/Claude_otherpublisher"), local.join("Claude-Data/unrelated"),
+            local.join("Claude-3p"), roaming.join("Claude")] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let roots = roots_at(Some(&local), Some(&roaming));
+        assert_eq!(roots.len(), 4);
+        assert!(roots.iter().any(|root| root.path == local.join("Claude-Data/claude_pzs8sxrjxfjjc")));
+        assert!(!roots.iter().any(|root| root.path.ends_with("unrelated")));
+    }
 
     #[test]
     fn uuid_validation() {

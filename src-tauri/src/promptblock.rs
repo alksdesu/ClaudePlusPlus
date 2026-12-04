@@ -55,7 +55,7 @@ struct Needle {
     min_hits: usize,
 }
 
-/// 文本以 2.1.321（Desktop 自带）与 2.1.322（npm）实测为准，每条在单份 exe 内
+/// 文本以 2.1.321 / 2.1.335（Desktop 自带）与 2.1.322（npm）实测为准，每条在单份 exe 内
 /// 命中两处（明文 + 常量池）；statsig 键另含遥测名等引用。文本漂移时整份拒绝修改。
 const NEEDLES: &[Needle] = &[
     Needle {
@@ -697,6 +697,33 @@ pub use macos::{apply, restore, status};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read the installed CLI, but patch and execute only a temporary copy.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "set CLAUDEPP_TEST_CLI to an original Windows CLI"]
+    fn real_cli_prompt_roundtrip() {
+        let source = PathBuf::from(std::env::var_os("CLAUDEPP_TEST_CLI").expect("CLAUDEPP_TEST_CLI"));
+        let original = fs::read(&source).unwrap();
+        let (edits, hits) = plan_edits(&original, NEEDLES).unwrap();
+        assert_eq!(hits.len(), 9);
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("claude.exe");
+        fs::write(&exe, &original).unwrap();
+        let version = smoke_test(&exe).unwrap();
+        let mut data = original.clone();
+        write_edits(&mut data, &edits, false);
+        assert_eq!(data.len(), original.len());
+        fs::write(&exe, &data).unwrap();
+        assert!(probe_edits(&exe, &record_edits(&edits)).unwrap());
+        assert_eq!(smoke_test(&exe).unwrap(), version);
+        write_edits(&mut data, &planned_from_records(&record_edits(&edits)).unwrap(), true);
+        assert_eq!(data, original);
+        fs::write(&exe, &data).unwrap();
+        assert_eq!(smoke_test(&exe).unwrap(), version);
+        assert_eq!(fs::read(&source).unwrap(), original);
+        println!("{version}: {} segments, {} edits, startup and exact restoration passed", hits.len(), edits.len());
+    }
 
     #[test]
     fn needle_table_is_ascii_and_length_preserving() {

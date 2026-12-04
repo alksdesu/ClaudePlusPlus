@@ -67,7 +67,7 @@ The Fast Mode wrapper supports official API keys and token authentication throug
 
 ## Build
 
-Requires Node.js and Rust stable.
+Requires Node.js 20 or newer and Rust stable. The default Windows MSVC toolchain also needs Visual Studio Build Tools with Desktop development with C++ and the Windows SDK. Import the repository's [`.vsconfig`](.vsconfig) in the Microsoft installer to select the required MSVC x64/x86 and Windows 11 SDK components; installing Visual Studio Installer alone is not sufficient to compile.
 
 ```bash
 npm install
@@ -75,6 +75,12 @@ npx tauri build
 ```
 
 Always package with `npx tauri build`: an exe from plain `cargo build` loads the dev server and opens to a blank page. Run tests with `npm run check`, `npm run test:ui` and `cd src-tauri && cargo test`.
+
+## Windows 18.x compatibility
+
+0.5.13 discovers modern `%LOCALAPPDATA%\Claude-Data\claude_<publisher>\` profiles alongside legacy `Claude-3p` / `Claude` roots. Session discovery, storage unification, Fast wrappers and prompt blocking share these roots; the watcher attaches profiles created after startup.
+
+Validated against Desktop `18.35363.0.0` and bundled CLI `2.1.335`, including native feature combinations, ASAR integrity and prompt edits. The extracted prewarm function and shared exports are matched structurally while preserving organization policy and launcher checks. See [Windows compatibility validation](docs/windows-compatibility.md) for reproducible checks.
 
 ## Disclaimer
 

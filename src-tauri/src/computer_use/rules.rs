@@ -287,7 +287,7 @@ fn patch_config(text: &str, platform: Platform, mask: u8) -> Result<String> {
 rule!(
     prewarm_entry,
     concat!(
-        r#"async sparePrewarmSupport\(\)\{(?:if\(!(?P<flags>[\w$]+(?:\.[\w$]+)?)\("4237076858"\)(?:\|\|[\w$]+(?:\.[\w$]+)?\(\))?\)"#,
+        r#"(?:async sparePrewarmSupport\(\)|async function [\w$]+\(\))\{(?:if\(!(?P<flags>[\w$]+(?:\.[\w$]+)?)\("4237076858"\)(?:\|\|[\w$]+(?:\.[\w$]+)?\(\))?\)"#,
         r#"return\{unsupported:"gate_off"\};|if\(![\w$]+(?:\.[\w$]+)?\(\)\)return\{unsupported:"flags_not_loaded"\};"#,
         r#"if\([\w$]+(?:\.[\w$]+)?\(\)\)return\{unsupported:"connector_names"\};)"#,
         r#"(?P<gate>if\((?P<deploy>[\w$]+(?:\.[\w$]+)?)\(\)\.type!=="1p"\)return\{unsupported:"third_party"\};)?"#,
@@ -301,7 +301,7 @@ pub fn prewarm_uses_rollout(text: &str) -> Result<bool> {
 rule!(
     prewarm_delegate,
     concat!(
-        r"^let (?P<result>[\w$]+)=await (?P<module>[\w$]+)\.backgroundStartSupport\(\);",
+        r"^let (?P<result>[\w$]+)=await (?P<module>[\w$]+)\.(?:backgroundStartSupport|t)\(\);",
         r"return (?P<r2>[\w$]+)\.refused\?\{unsupported:(?P<r3>[\w$]+)\.refused\}:",
         r"\{unsupported:void 0,orgLauncher:(?P<r4>[\w$]+)\.orgLauncher\}\}"
     )
@@ -310,9 +310,11 @@ rule!(
 pub fn prewarm_helper(text: &str) -> Result<Option<String>> {
     let entry = only(prewarm_entry(), text, &[], "原生预热入口")?;
     let span = entry.get(0).context("预热入口范围缺失")?;
-    let end = body_end(text, span.start() + "async sparePrewarmSupport()".len())?;
+    let open = span.start() + span.as_str().find('{').context("预热函数体缺失")?;
+    let end = body_end(text, open)?;
     let tail = &text[span.end()..end];
-    if !tail.contains("backgroundStartSupport") {
+    if !tail.contains("backgroundStartSupport") && !prewarm_delegate().is_match(tail) {
+        ensure!(!span.as_str().starts_with("async function "), "独立预热函数的共享调用未适配");
         return Ok(None);
     }
     ensure!(entry.name("gate").is_none(), "预热门槛同时出现在本地和共享模块");
@@ -386,16 +388,23 @@ rule!(
     concat!(
         r"async function (?P<name>[\w$]+)\(\)\{",
         r#"(?P<gate>if\([\w$]+(?:\.[\w$]+)?\(\)\.type!=="1p"\)return\{refused:"third_party"\};)?"#,
+        r#"(?:if\(await [\w$]+\.[\w$]+\(\)\)return\{refused:"code_mode"\};)?"#,
         r"let (?P<policy>[\w$]+);try\{(?P<p2>[\w$]+)=await (?P<module>[\w$]+)\.[\w$]+\(\)\}",
         r#"catch\{return\{refused:"org_launcher"\}\}return (?P<m2>[\w$]+)\.[\w$]+\((?P<p3>[\w$]+)\)\?"#,
         r#"\{refused:"org_launcher"\}:\{refused:void 0,orgLauncher:(?P<p4>[\w$]+)\}\}"#,
-        r"exports\.backgroundStartSupport=(?P<export>[\w$]+);"
+        r"(?:exports\.backgroundStartSupport=|exports\.[\w$]+=[\w$]+,exports\.t=)(?P<export>[\w$]+);"
     )
 );
 
 fn prewarm_gate(text: &str) -> Result<Captures<'_>> {
-    if text.contains("exports.backgroundStartSupport=") {
-        return only(background_start(), text, &[&["name", "export"], &["policy", "p2", "p3", "p4"], &["module", "m2"]], "预热共享检查");
+    if text.contains("exports.backgroundStartSupport=") || text.contains("backgroundStartSupport:()=>") {
+        let caps = only(background_start(), text, &[&["name", "export"], &["policy", "p2", "p3", "p4"], &["module", "m2"]], "预热共享检查")?;
+        if !text.contains("exports.backgroundStartSupport=") {
+            let export = Regex::new(&format!(r"backgroundStartSupport:\(\)=>{}[,}}]", regex::escape(&caps["name"])))?;
+            ensure!(export.find_iter(text).count() == 1,
+                "预热共享导出引用不一致");
+        }
+        return Ok(caps);
     }
     ensure!(prewarm_helper(text)?.is_none(), "预热检查位于共享模块，不能按本地入口判断");
     only(prewarm_entry(), text, &[], "原生预热入口")
@@ -1056,6 +1065,34 @@ mod tests {
 
     fn source() -> String {
         format!("var A=1,B=2,C=3,D=4;{GATES}{HELPER}{CONFIG}")
+    }
+
+    #[test]
+    fn extracted_prewarm_keeps_code_mode_and_launcher_checks() {
+        let sessions = concat!(
+            "var Xr=require(\"./index.chunk-shared.js\"),S=require(\"./index.chunk-claim.js\");",
+            "async function Ofe(){if(!t.cJt())return{unsupported:\"flags_not_loaded\"};",
+            "if(t.oet())return{unsupported:\"connector_names\"};let e=await Xr.t();",
+            "return e.refused?{unsupported:e.refused}:{unsupported:void 0,orgLauncher:e.orgLauncher}}",
+            "claim({options:S.v(n.sdkOptions,{userAdditionalDirectories:n.userAdditionalDirectories,bootModel:e.bootModel})});"
+        );
+        assert!(!prewarm_uses_rollout(sessions).unwrap());
+        assert_eq!(prewarm_helper(sessions).unwrap().as_deref(), Some("index.chunk-shared.js"));
+        assert_eq!(prewarm_claim_helper(sessions).unwrap().as_deref(), Some("index.chunk-claim.js"));
+        let shared = concat!(
+            "var i=e.r({backgroundStartSupport:()=>a});async function a(){",
+            "if(t.Han().type!==\"1p\")return{refused:\"third_party\"};",
+            "if(await r.n())return{refused:\"code_mode\"};let e;try{e=await n.a()}",
+            "catch{return{refused:\"org_launcher\"}}return n.v(e)?{refused:\"org_launcher\"}:",
+            "{refused:void 0,orgLauncher:e}}exports.n=i,exports.t=a;"
+        );
+        assert!(!prewarm_installed(shared).unwrap());
+        let patched = patch_prewarm(shared).unwrap();
+        assert!(prewarm_installed(&patched).unwrap());
+        assert_eq!(patched, shared.replace("if(t.Han().type!==\"1p\")return{refused:\"third_party\"};", ""));
+        assert!(prewarm_installed(&shared.replace("exports.t=a", "exports.t=b")).is_err());
+        assert!(prewarm_installed(&shared.replace("backgroundStartSupport:()=>a", "backgroundStartSupport:()=>abc")).is_err());
+        assert!(prewarm_helper(&sessions.replace("e.refused?", "other.refused?")).is_err());
     }
 
     #[test]

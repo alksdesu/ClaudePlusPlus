@@ -135,7 +135,7 @@ pub fn spawn(state: Arc<WatchState>, on_event: impl Fn(&str, String) + Send + 's
                 }
             }
         }).ok();
-        let roots = watch_roots();
+        let mut roots = watch_roots();
         for root in &roots {
             // depth-2 combos appear under these roots; recursive keeps it simple
             if let Some(watcher) = &mut watcher { let _ = watcher.watch(root, RecursiveMode::Recursive); }
@@ -168,6 +168,17 @@ pub fn spawn(state: Arc<WatchState>, on_event: impl Fn(&str, String) + Send + 's
 
             if state.paused.load(Ordering::Relaxed) {
                 continue;
+            }
+            // Desktop can create a new package profile after this watcher starts.
+            // Attach its session pools and bundled CLI on the next wake/poll as well.
+            if let Some(watcher) = &mut watcher {
+                for root in watch_roots() {
+                    if !roots.contains(&root)
+                        && watcher.watch(&root, RecursiveMode::Recursive).is_ok()
+                    {
+                        roots.push(root);
+                    }
+                }
             }
             // only an in-flight update defers the other guards; an unreadable journal must not starve them
             match crate::computer_use::updates::tick() {

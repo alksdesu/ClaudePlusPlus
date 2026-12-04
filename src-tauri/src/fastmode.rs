@@ -251,12 +251,14 @@ pub(crate) fn latest_cli(root: &Path) -> Option<CliInstall> {
     })
 }
 
-fn cli_root() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|d| d.join("Claude-3p").join("claude-code"))
+fn cli_roots() -> Vec<PathBuf> {
+    crate::discovery::default_roots().into_iter()
+        .map(|root| root.path.join("claude-code")).filter(|root| root.is_dir()).collect()
 }
 
 pub(crate) fn current_cli() -> Option<CliInstall> {
-    cli_root().and_then(|root| latest_cli(&root))
+    cli_roots().iter().filter_map(|root| latest_cli(root))
+        .reduce(|best, next| if parse_version(&next.version) > parse_version(&best.version) { next } else { best })
 }
 
 /// 构建子目录名是哈希，提示里带上版本号才看得懂
@@ -419,6 +421,17 @@ fn adopt_existing(status: &FastModeStatus, settings: &mut FastModeSettings) -> b
     true
 }
 
+fn finish_status(mut status: FastModeStatus, adoption_path: Option<&Path>) -> FastModeStatus {
+    if let Some(path) = adoption_path {
+        let mut settings = status.settings.clone();
+        if adopt_existing(&status, &mut settings) {
+            let _ = save_settings_to(path, &settings);
+            status.settings = settings;
+        }
+    }
+    status
+}
+
 /// 账本只记确实生效的组件：没 patch 上的 renderer 不能顶着当前 Desktop 版本号
 fn record_live_versions(settings: &mut FastModeSettings, status: &FastModeStatus) -> bool {
     let wrapper_live = status.wrapper == WrapperState::Deployed;
@@ -531,11 +544,12 @@ fn restore_version_dir(version_dir: &Path) -> Result<bool> {
 
 #[cfg(any(windows, target_os = "macos"))]
 fn restore_all_cli() -> Result<usize> {
-    let Some(root) = cli_root() else { return Ok(0) };
     let mut restored = 0;
-    for entry in fs::read_dir(&root).ok().into_iter().flatten().flatten() {
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) && restore_version_dir(&entry.path())? {
-            restored += 1;
+    for root in cli_roots() {
+        for entry in fs::read_dir(&root).ok().into_iter().flatten().flatten() {
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) && restore_version_dir(&entry.path())? {
+                restored += 1;
+            }
         }
     }
     Ok(restored)
@@ -1317,15 +1331,15 @@ mod imp {
         snapshot(current_cli().as_ref())
     }
 
-    pub fn status() -> FastModeStatus {
-        let mut status = status_light();
-        let mut settings = status.settings.clone();
-        if adopt_existing(&status, &mut settings) {
-            let _ = save_settings(&settings);
-            status.settings = settings;
-        }
+    /// Inspect live state without adopting installations or writing settings.
+    pub fn status_readonly() -> FastModeStatus {
+        let mut status = finish_status(status_light(), None);
         status.speed = speed_stats();
         status
+    }
+
+    pub fn status() -> FastModeStatus {
+        finish_status(status_readonly(), Some(&settings_path()))
     }
 
     pub(super) fn deploy_wrapper(dir: &Path) -> Result<()> {
@@ -1572,7 +1586,7 @@ mod imp {
         let before = snapshot(cli.as_ref());
         let wrapper = cli
             .as_ref()
-            .context("未找到 Desktop 装好的 bundled CLI（Claude-3p\\claude-code）")
+            .context("未找到 Desktop 装好的 bundled CLI（Claude-Data 或旧版数据目录下的 claude-code）")
             .and_then(deploy_cli);
         let renderer = match before.renderer.state {
             _ if before.renderer.native => Ok(NATIVE_NOTE.to_string()),
@@ -2529,15 +2543,15 @@ mod imp {
         snapshot(current_cli().as_ref())
     }
 
-    pub fn status() -> FastModeStatus {
-        let mut status = status_light();
-        let mut settings = status.settings.clone();
-        if adopt_existing(&status, &mut settings) {
-            let _ = save_settings(&settings);
-            status.settings = settings;
-        }
+    /// Inspect live state without adopting installations or writing settings.
+    pub fn status_readonly() -> FastModeStatus {
+        let mut status = finish_status(status_light(), None);
         status.speed = speed_stats();
         status
+    }
+
+    pub fn status() -> FastModeStatus {
+        finish_status(status_readonly(), Some(&settings_path()))
     }
 
     pub fn install() -> Result<ActionReport> {
@@ -3269,7 +3283,7 @@ mod imp {
 
     use super::*;
 
-    pub fn status() -> FastModeStatus {
+    pub fn status_readonly() -> FastModeStatus {
         FastModeStatus {
             supported: false,
             desktop_version: None,
@@ -3286,6 +3300,10 @@ mod imp {
             settings: FastModeSettings::default(),
             speed: SpeedStats::default(),
         }
+    }
+
+    pub fn status() -> FastModeStatus {
+        status_readonly()
     }
 
     pub fn install() -> Result<ActionReport> {
@@ -3531,6 +3549,37 @@ mod shared_tests {
         assert!(!adopt_existing(&status_with(WrapperState::Absent, RendererState::Unsupported), &mut mac));
         assert!(adopt_existing(&status_with(WrapperState::Deployed, RendererState::Unsupported), &mut mac));
         assert_eq!(mac.patched_desktop_version, None);
+    }
+
+    #[test]
+    fn readonly_status_does_not_create_or_change_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings/fastmode.json");
+        let snapshot = || {
+            let mut status = status_with(WrapperState::Deployed, RendererState::Pristine);
+            status.settings = load_settings_from(&path);
+            status
+        };
+
+        let readonly = finish_status(snapshot(), None);
+        assert_eq!(readonly.wrapper, WrapperState::Deployed);
+        assert!(!readonly.settings.installed);
+        assert!(!path.parent().unwrap().exists());
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = br#"{ "installed": false, "auto": false }"#;
+        fs::write(&path, original).unwrap();
+        let readonly = finish_status(snapshot(), None);
+        assert!(!readonly.settings.installed && !readonly.settings.auto);
+        assert_eq!(fs::read(&path).unwrap().as_slice(), original.as_slice());
+        assert!(!path.with_extension("json.tmp").exists());
+
+        // The UI path still adopts a live wrapper and persists its version.
+        let interactive = finish_status(snapshot(), Some(&path));
+        assert!(interactive.settings.installed);
+        let persisted = load_settings_from(&path);
+        assert!(persisted.installed && !persisted.auto);
+        assert_eq!(persisted.patched_cli_version.as_deref(), Some("2.1.260"));
     }
 
     fn ok(message: &str) -> Option<Result<String>> {

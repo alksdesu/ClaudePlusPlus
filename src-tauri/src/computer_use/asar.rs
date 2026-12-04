@@ -289,6 +289,25 @@ impl Archive {
         Ok((helper, text))
     }
 
+    fn locate_prewarm(&mut self) -> Result<(String, String)> {
+        // 18.x extracts the method into a named function; retain the older method layout.
+        let mut found = None;
+        for name in self.main_entries()? {
+            let path = [".vite", "build", name.as_str()];
+            let source = self.read(&path)?;
+            if ![PREWARM_MARKER, "unsupported:\"connector_names\""].iter()
+                .any(|marker| memchr::memmem::find(&source, marker.as_bytes()).is_some()) {
+                continue;
+            }
+            let text = String::from_utf8(source).context("预热模块不是 UTF-8")?;
+            rules::prewarm_uses_rollout(&text)?;
+            ensure!(found.is_none(), "原生预热入口不唯一");
+            self.verify_entry(&path, text.as_bytes())?;
+            found = Some((name, text));
+        }
+        found.context("未找到原生预热入口")
+    }
+
     fn prewarm_claim(&mut self, sessions: &str) -> Result<Option<(String, String)>> {
         let Some(name) = rules::prewarm_claim_helper(sessions)? else { return Ok(None); };
         let source = String::from_utf8(self.source(&[".vite", "build", &name])?).context("预热接管模块不是 UTF-8")?;
@@ -312,7 +331,7 @@ pub(super) fn rules_selection(
     let mut archive = Archive::open(path)?;
     let (_, main) = archive.locate_marker(MAIN_MARKER, "原生配置")?;
     let mask = rules::main_mask(&main, platform)?;
-    let (name, prewarm) = archive.locate_marker(PREWARM_MARKER, "原生预热")?;
+    let (name, prewarm) = archive.locate_prewarm()?;
     ensure!(
         rules::fast_start_installed(&prewarm)? != Some(true) || mask & rules::FAST_STATUS != 0,
         "Fast 启动设置与模型入口状态不一致"
@@ -340,7 +359,7 @@ pub(super) fn rules_selection(
 pub(super) fn rules_upgrade_needed(path: &Path) -> Result<bool> {
     let mut archive = Archive::open(path)?;
     let (_, main) = archive.locate_marker(MAIN_MARKER, "原生配置")?;
-    let (_, sessions) = archive.locate_marker(PREWARM_MARKER, "原生预热")?;
+    let (_, sessions) = archive.locate_prewarm()?;
     Ok(rules::fast_main_upgrade_needed(&main)?
         || rules::fast_main_installed(&main)? == Some(true)
             && rules::fast_start_installed(&sessions)? == Some(false))
@@ -357,7 +376,7 @@ pub(super) fn patch_with_rules(
         "必须从官方基线组合原生补丁"
     );
     let mut archive = Archive::open(path)?;
-    let (_, prewarm) = archive.locate_marker(PREWARM_MARKER, "原生预热")?;
+    let (_, prewarm) = archive.locate_prewarm()?;
     let main_mask = if rules::prewarm_uses_rollout(&prewarm)? { mask } else { mask & !rules::PREWARM };
     drop(archive);
     if main_mask != 0 {
@@ -368,12 +387,12 @@ pub(super) fn patch_with_rules(
     }
     if mask & rules::PREWARM != 0 {
         let mut archive = Archive::open(path)?;
-        let (name, prewarm) = archive.locate_marker(PREWARM_MARKER, "原生预热")?;
+        let (name, prewarm) = archive.locate_prewarm()?;
         let (name, source) = archive.prewarm_gate(name, prewarm)?;
         let modified = rules::patch_prewarm(&source)?;
         replace_entry(path, archive, &name, modified.as_bytes())?;
         let mut archive = Archive::open(path)?;
-        let (_, sessions) = archive.locate_marker(PREWARM_MARKER, "原生预热")?;
+        let (_, sessions) = archive.locate_prewarm()?;
         if let Some((name, source)) = archive.prewarm_claim(&sessions)? {
             let modified = rules::patch_prewarm_claim(&source)?;
             replace_entry(path, archive, &name, modified.as_bytes())?;
@@ -381,7 +400,7 @@ pub(super) fn patch_with_rules(
     }
     if mask & rules::FAST_STATUS != 0 {
         let mut archive = Archive::open(path)?;
-        let (name, sessions) = archive.locate_marker(PREWARM_MARKER, "原生预热")?;
+        let (name, sessions) = archive.locate_prewarm()?;
         if rules::fast_start_installed(&sessions)?.is_some() {
             let modified = rules::patch_fast_start(&sessions)?;
             replace_entry(path, archive, &name, modified.as_bytes())?;
@@ -399,7 +418,7 @@ pub(super) fn validate_rules(path: &Path) -> Result<()> {
     let mut archive = Archive::open(path)?;
     let (_, main) = archive.locate_marker(MAIN_MARKER, "原生配置")?;
     if rules::main_mask(&main, rules::Platform::Macos)? == 0 {
-        let (name, prewarm) = archive.locate_marker(PREWARM_MARKER, "原生预热")?;
+        let (name, prewarm) = archive.locate_prewarm()?;
         let mask = rules::Platform::Macos.supported();
         let mask = if rules::prewarm_uses_rollout(&prewarm)? { mask } else { mask & !rules::PREWARM };
         rules::patch_main(&main, rules::Platform::Macos, mask)?;
