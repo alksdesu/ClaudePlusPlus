@@ -47,13 +47,14 @@ pub(super) fn selection(app: &Path) -> Result<Selection> {
     Ok(selected)
 }
 
-pub(super) fn needs_upgrade(app: &Path) -> Result<bool> {
-    if asar::rules_upgrade_needed(&app.join(MAIN))? {
-        return Ok(true);
+pub(super) fn needs_upgrade(app: &Path, selected: Selection) -> Result<bool> {
+    let mut resources = Resources::at(app.join("Contents/Resources"))?;
+    if selected.fast_mode_status {
+        if asar::rules_upgrade_needed(&app.join(MAIN))? { return Ok(true); }
+        let (_, lookup) = resources.fast_model_lookup()?.context("未找到 Fast 模型查找入口")?;
+        if !rules::fast_model_lookup_installed(&lookup)? { return Ok(true); }
     }
-    let (_, lookup) = Resources::at(app.join("Contents/Resources"))?
-        .fast_model_lookup()?.context("未找到 Fast 模型查找入口")?;
-    Ok(!rules::fast_model_lookup_installed(&lookup)?)
+    Ok(selected.chinese && resources.catalogs_need_upgrade()?)
 }
 
 pub(super) fn patch(app: &Path, selected: Selection) -> Result<()> {

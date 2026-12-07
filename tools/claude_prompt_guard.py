@@ -23,7 +23,8 @@ MARKER = b'/*claudepp:heron-guard:2*/'
 SNAPSHOT = b'type:"prompt_snapshot",'
 STAMPED_SNAPSHOT = b'type:"prompt_snapshot",cppHeronGuard:1,'
 SNAPSHOT_READER = re.compile(
-    rb'(function [\w$]+\(([\w$]+)\)\{let ([\w$]+)=\2\.findLast\(([\w$]+)\)\?\.attachment;)'
+    rb'(function [\w$]+\(([\w$]+)\)\{let ([\w$]+)='
+    rb'(?:\2|[\w$]+\(\2,"prompt_snapshot"\))\.findLast\(([\w$]+)\)\?\.attachment;)'
     rb'if\(\3===void 0(?:\|\|\3\.cppHeronGuard!==1)?\)return;'
 )
 TRAILER = b'\n---- Bun! ----\n'

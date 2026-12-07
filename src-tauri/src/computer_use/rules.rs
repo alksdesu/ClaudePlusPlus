@@ -287,37 +287,61 @@ fn patch_config(text: &str, platform: Platform, mask: u8) -> Result<String> {
 rule!(
     prewarm_entry,
     concat!(
-        r#"async sparePrewarmSupport\(\)\{(?:if\(!(?P<flags>[\w$]+(?:\.[\w$]+)?)\("4237076858"\)(?:\|\|[\w$]+(?:\.[\w$]+)?\(\))?\)"#,
+        r#"async (?:sparePrewarmSupport|function (?P<function>[\w$]+))\(\)(?P<open>\{)(?:if\(!(?P<flags>[\w$]+(?:\.[\w$]+)?)\("4237076858"\)(?:\|\|[\w$]+(?:\.[\w$]+)?\(\))?\)"#,
         r#"return\{unsupported:"gate_off"\};|if\(![\w$]+(?:\.[\w$]+)?\(\)\)return\{unsupported:"flags_not_loaded"\};"#,
         r#"if\([\w$]+(?:\.[\w$]+)?\(\)\)return\{unsupported:"connector_names"\};)"#,
         r#"(?P<gate>if\((?P<deploy>[\w$]+(?:\.[\w$]+)?)\(\)\.type!=="1p"\)return\{unsupported:"third_party"\};)?"#,
     )
 );
 
+rule!(
+    prewarm_call,
+    concat!(
+        r"let (?P<result>[\w$]+)=await (?P<function>[\w$]+)\(\);if\((?P<r2>[\w$]+)\.unsupported\)",
+        r#"return this\.spareLog\.note\("unsupported",(?P<r3>[\w$]+)\.unsupported\),\{ok:!1,refusedReason:"unsupported"\};"#
+    )
+);
+
+fn prewarm_parts(text: &str) -> Result<Captures<'_>> {
+    let entry = only(prewarm_entry(), text, &[], "原生预热入口")?;
+    if let Some(function) = entry.name("function") {
+        let call = only(prewarm_call(), text, &[&["result", "r2", "r3"]], "预热检查调用")?;
+        ensure!(call["function"] == *function.as_str(), "预热调用与检查函数不一致");
+    }
+    Ok(entry)
+}
+
 pub fn prewarm_uses_rollout(text: &str) -> Result<bool> {
-    Ok(only(prewarm_entry(), text, &[], "原生预热入口")?.name("flags").is_some())
+    Ok(prewarm_parts(text)?.name("flags").is_some())
 }
 
 rule!(
     prewarm_delegate,
     concat!(
-        r"^let (?P<result>[\w$]+)=await (?P<module>[\w$]+)\.backgroundStartSupport\(\);",
+        r"^let (?P<result>[\w$]+)=await (?P<module>[\w$]+)\.(?P<export>[\w$]+)\(\);",
         r"return (?P<r2>[\w$]+)\.refused\?\{unsupported:(?P<r3>[\w$]+)\.refused\}:",
         r"\{unsupported:void 0,orgLauncher:(?P<r4>[\w$]+)\.orgLauncher\}\}"
     )
 );
 
-pub fn prewarm_helper(text: &str) -> Result<Option<String>> {
-    let entry = only(prewarm_entry(), text, &[], "原生预热入口")?;
+#[derive(Debug)]
+pub struct PrewarmHelper {
+    pub file: String,
+    pub export: String,
+}
+
+pub fn prewarm_helper(text: &str) -> Result<Option<PrewarmHelper>> {
+    let entry = prewarm_parts(text)?;
     let span = entry.get(0).context("预热入口范围缺失")?;
-    let end = body_end(text, span.start() + "async sparePrewarmSupport()".len())?;
+    let end = body_end(text, entry.name("open").context("预热函数体缺失")?.start())?;
     let tail = &text[span.end()..end];
-    if !tail.contains("backgroundStartSupport") {
+    if !prewarm_delegate().is_match(tail) {
+        ensure!(entry.name("function").is_none() && !tail.contains("backgroundStartSupport"), "预热共享调用结构已变化");
         return Ok(None);
     }
     ensure!(entry.name("gate").is_none(), "预热门槛同时出现在本地和共享模块");
     let call = only(prewarm_delegate(), tail, &[&["result", "r2", "r3", "r4"]], "预热共享调用")?;
-    module_file(text, &call["module"]).map(Some)
+    Ok(Some(PrewarmHelper { file: module_file(text, &call["module"])?, export: call["export"].to_owned() }))
 }
 
 fn module_file(text: &str, module: &str) -> Result<String> {
@@ -386,19 +410,45 @@ rule!(
     concat!(
         r"async function (?P<name>[\w$]+)\(\)\{",
         r#"(?P<gate>if\([\w$]+(?:\.[\w$]+)?\(\)\.type!=="1p"\)return\{refused:"third_party"\};)?"#,
+        r#"(?:if\(await [\w$]+\.[\w$]+\(\)\)return\{refused:"code_mode"\};)?"#,
         r"let (?P<policy>[\w$]+);try\{(?P<p2>[\w$]+)=await (?P<module>[\w$]+)\.[\w$]+\(\)\}",
         r#"catch\{return\{refused:"org_launcher"\}\}return (?P<m2>[\w$]+)\.[\w$]+\((?P<p3>[\w$]+)\)\?"#,
         r#"\{refused:"org_launcher"\}:\{refused:void 0,orgLauncher:(?P<p4>[\w$]+)\}\}"#,
-        r"exports\.backgroundStartSupport=(?P<export>[\w$]+);"
     )
 );
 
+fn exported_function(text: &str, export: &str, function: &str) -> Result<bool> {
+    let pattern = Regex::new(&format!(r"\bexports\.{}={}(?:;|,)", regex::escape(export), regex::escape(function)))?;
+    Ok(pattern.find_iter(text).count() == 1)
+}
+
+fn background_parts(text: &str) -> Result<Captures<'_>> {
+    let caps = only(background_start(), text, &[&["policy", "p2", "p3", "p4"], &["module", "m2"]], "预热共享检查")?;
+    let function = &caps["name"];
+    if !exported_function(text, "backgroundStartSupport", function)? {
+        let namespace = Regex::new(&format!(
+            r"(?:var|let|const) (?P<namespace>[\w$]+)=[\w$]+\.r\(\{{backgroundStartSupport:\(\)=>{}\}}\);",
+            regex::escape(function)
+        ))?;
+        let export = only(&namespace, text, &[], "预热共享命名导出")?;
+        let binding = Regex::new(&format!(r"\bexports\.[\w$]+={}(?:;|,)", regex::escape(&export["namespace"])))?;
+        ensure!(binding.find_iter(text).count() == 1, "预热共享命名空间未导出");
+    }
+    Ok(caps)
+}
+
+pub fn validate_prewarm_export(text: &str, export: &str) -> Result<()> {
+    let caps = background_parts(text)?;
+    ensure!(exported_function(text, export, &caps["name"])?, "预热调用的导出不指向检查函数");
+    Ok(())
+}
+
 fn prewarm_gate(text: &str) -> Result<Captures<'_>> {
-    if text.contains("exports.backgroundStartSupport=") {
-        return only(background_start(), text, &[&["name", "export"], &["policy", "p2", "p3", "p4"], &["module", "m2"]], "预热共享检查");
+    if text.contains("exports.backgroundStartSupport=") || text.contains("backgroundStartSupport:()=>") {
+        return background_parts(text);
     }
     ensure!(prewarm_helper(text)?.is_none(), "预热检查位于共享模块，不能按本地入口判断");
-    only(prewarm_entry(), text, &[], "原生预热入口")
+    prewarm_parts(text)
 }
 
 pub fn prewarm_installed(text: &str) -> Result<bool> {
@@ -1205,7 +1255,7 @@ mod tests {
             "let result=await bg.backgroundStartSupport();return result.refused?",
             "{unsupported:result.refused}:{unsupported:void 0,orgLauncher:result.orgLauncher}}"
         );
-        assert_eq!(prewarm_helper(source).unwrap().as_deref(), Some("index.helper.js"));
+        assert_eq!(prewarm_helper(source).unwrap().as_ref().map(|h| h.file.as_str()), Some("index.helper.js"));
         assert!(!prewarm_uses_rollout(source).unwrap());
         assert!(prewarm_installed(source).is_err());
         assert!(patch_prewarm(source).is_err());
@@ -1217,6 +1267,57 @@ mod tests {
         ] {
             assert!(prewarm_helper(&changed).is_err());
         }
+    }
+
+    #[test]
+    fn independent_prewarm_checks_resolve_the_called_export() {
+        let source = concat!(
+            r#"const bg=require("./index.helper.js");"#,
+            r#"async function check(){if(!t.ready())return{unsupported:"flags_not_loaded"};if(t.connectors())return{unsupported:"connector_names"};"#,
+            "let e=await bg.t();return e.refused?{unsupported:e.refused}:{unsupported:void 0,orgLauncher:e.orgLauncher}}",
+            r#"async prewarmSpare(options){let result=await check();if(result.unsupported)return this.spareLog.note("unsupported",result.unsupported),{ok:!1,refusedReason:"unsupported"};return options}"#
+        );
+        let helper = prewarm_helper(source).unwrap().unwrap();
+        assert_eq!(helper.file, "index.helper.js");
+        assert_eq!(helper.export, "t");
+        assert!(!prewarm_uses_rollout(source).unwrap());
+        for changed in [source.replace("await check()", "await other()"), source.replace("unsupported:e.refused", "unsupported:other.refused"), source.replace("bg.t()", "other.t()"), format!("{source}{source}")] {
+            assert!(prewarm_helper(&changed).is_err());
+        }
+    }
+
+    #[test]
+    fn namespace_prewarm_exports_keep_code_mode_and_launcher_checks() {
+        let source = concat!(
+            "var namespace=wrapper.r({backgroundStartSupport:()=>start});",
+            r#"async function start(){if(deployment().type!=="1p")return{refused:"third_party"};"#,
+            r#"if(await mode.blocked())return{refused:"code_mode"};let policy;try{policy=await launcher.read()}catch{return{refused:"org_launcher"}}"#,
+            r#"return launcher.blocked(policy)?{refused:"org_launcher"}:{refused:void 0,orgLauncher:policy}}exports.n=namespace,exports.t=start;"#
+        );
+        validate_prewarm_export(source, "t").unwrap();
+        assert!(validate_prewarm_export(source, "n").is_err());
+        let patched = patch_prewarm(source).unwrap();
+        assert!(prewarm_installed(&patched).unwrap());
+        validate_prewarm_export(&patched, "t").unwrap();
+        for changed in [source.replace("()=>start", "()=>other"), source.replace("exports.n=namespace", "exports.n=other"), source.replace("code_mode", "unknown_mode")] {
+            assert!(prewarm_installed(&changed).is_err());
+        }
+        let script = format!(r#"
+            const assert=require('node:assert/strict');
+            async function run(codeMode,orgBlocked,throws){{
+                const exports={{}},calls=[],policy={{id:'policy'}};
+                new Function('exports','wrapper','deployment','mode','launcher',{source})(exports,{{r:x=>x}},()=>({{type:'3p'}}),{{blocked:async()=>{{calls.push('mode');return codeMode}}}},{{read:async()=>{{calls.push('read');if(throws)throw Error('unread');return policy}},blocked:value=>{{assert.strictEqual(value,policy);calls.push('org');return orgBlocked}}}});
+                return {{value:await exports.t(),calls,policy}};
+            }}
+            (async()=>{{
+                const blocked=await run(true,false,false);assert.equal(blocked.value.refused,'code_mode');assert.deepEqual(blocked.calls,['mode']);
+                assert.equal((await run(false,true,false)).value.refused,'org_launcher');
+                assert.equal((await run(false,false,true)).value.refused,'org_launcher');
+                const allowed=await run(false,false,false);assert.strictEqual(allowed.value.orgLauncher,allowed.policy);assert.deepEqual(allowed.calls,['mode','read','org']);
+            }})().catch(error=>{{console.error(error);process.exitCode=1}});
+        "#, source=serde_json::to_string(&patched).unwrap());
+        let output = std::process::Command::new("node").args(["-e", &script]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
 
     #[test]
@@ -1600,10 +1701,11 @@ mod tests {
             if let Some(dir) = &output { std::fs::write(dir.join(name).with_extension("cjs"), patched).unwrap(); }
         }
         let (name, gate) = match prewarm_helper(&prewarm).unwrap() {
-            Some(name) => {
+            Some(helper) => {
                 let path = std::path::PathBuf::from(std::env::var_os("CLAUDEPP_PREWARM").unwrap());
-                let source = std::fs::read_to_string(path.parent().unwrap().join(&name)).unwrap();
-                (name, source)
+                let source = std::fs::read_to_string(path.parent().unwrap().join(&helper.file)).unwrap();
+                validate_prewarm_export(&source, &helper.export).unwrap();
+                (helper.file, source)
             }
             None => ("prewarm.cjs".into(), prewarm),
         };

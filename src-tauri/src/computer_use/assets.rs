@@ -190,18 +190,19 @@ impl Resources {
     }
 
     pub(crate) fn catalogs_present(&mut self) -> Result<bool> {
-        let mut found = 0;
-        for (name, _, expected) in catalogs::RESOURCES {
-            if let Some(bytes) = self.read(&format!("i18n/{name}"))? {
-                ensure!(asar::hash(&bytes) == *expected, "中文资源校验失败：{name}");
-                found += 1;
-            }
+        Ok(self.catalog_state()? != catalogs::State::Absent)
+    }
+
+    pub(crate) fn catalogs_need_upgrade(&mut self) -> Result<bool> {
+        Ok(self.catalog_state()? == catalogs::State::Legacy)
+    }
+
+    fn catalog_state(&mut self) -> Result<catalogs::State> {
+        let mut hashes = Vec::new();
+        for (name, _, _) in catalogs::RESOURCES {
+            hashes.push(self.read(&format!("i18n/{name}"))?.map(|bytes| asar::hash(&bytes)));
         }
-        ensure!(
-            found == 0 || found == catalogs::RESOURCES.len(),
-            "中文词典只安装了一部分"
-        );
-        Ok(found > 0)
+        catalogs::classify(&hashes)
     }
 
     pub(crate) fn apply(mut self, selection: Selection, boundary: &Path) -> Result<Option<String>> {

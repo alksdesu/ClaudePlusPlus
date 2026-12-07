@@ -175,7 +175,7 @@ pub(super) fn inspect(app: &Path) -> Result<(String, asar::PatchState)> {
         let selected = structure::selection(app)?;
         let state = if selected.is_empty() {
             asar::PatchState::Pristine
-        } else if selected.fast_mode_status && structure::needs_upgrade(app)? {
+        } else if structure::needs_upgrade(app, selected)? {
             asar::PatchState::Legacy
         } else {
             asar::PatchState::Patched
@@ -187,7 +187,7 @@ pub(super) fn inspect(app: &Path) -> Result<(String, asar::PatchState)> {
         !fs::symlink_metadata(&archive)?.is_symlink(),
         "app.asar 不允许是符号链接"
     );
-    let (state, header_hash) = asar::inspect(&archive, version)?;
+    let (mut state, header_hash) = asar::inspect(&archive, version)?;
     let selected = asar::active_selection(&archive, version)?;
     renderer::inspect(
         app,
@@ -198,7 +198,11 @@ pub(super) fn inspect(app: &Path) -> Result<(String, asar::PatchState)> {
             &asar::PatchState::Pristine
         },
     )?;
-    super::native::language::installed(app, version)?;
+    if super::native::language::installed(app, version)?
+        && super::native::catalogs::state(&app.join("Contents/Resources/ion-dist/i18n"))? == super::native::catalogs::State::Legacy
+    {
+        state = asar::PatchState::Legacy;
+    }
     super::fast_status::installed(app, version)?;
     let integrity = dict
         .get("ElectronAsarIntegrity")

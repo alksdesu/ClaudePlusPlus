@@ -695,6 +695,10 @@ impl Installation {
                         "{} 已安装，去 Desktop 设置里打开",
                         super::updates::names(current).join("、")
                     );
+                    if current.chinese && Resources::open(&self.app)?.catalogs_need_upgrade()? {
+                        s.state = "upgradeAvailable".into();
+                        s.message = "官方中文资源有更新，应用更改可从备份升级".into();
+                    }
                     // 换组合会在同一次提权里先还原再重装
                     s.can_install = !s.running;
                     return Ok(s);
@@ -797,7 +801,9 @@ impl Installation {
             if self.is_package_update(&record) {
                 self.verify_backup(&record)?;
             } else if record.phase == "installed" && self.owned(&record)? {
-                if verify_pair(&self.app, Scope::App)? == selection {
+                if verify_pair(&self.app, Scope::App)? == selection
+                    && !Resources::open(&self.app)?.catalogs_need_upgrade()?
+                {
                     self.verify_backup(&record)?;
                     return Ok("这些功能已经装好了".into());
                 }
