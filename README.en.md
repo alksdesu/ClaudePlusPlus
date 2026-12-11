@@ -78,9 +78,9 @@ Always package with `npx tauri build`: an exe from plain `cargo build` loads the
 
 ## Windows 18.x compatibility
 
-0.5.13 discovers modern `%LOCALAPPDATA%\Claude-Data\claude_<publisher>\` profiles alongside legacy `Claude-3p` / `Claude` roots. Session discovery, storage unification, Fast wrappers and prompt blocking share these roots; the watcher attaches profiles created after startup.
+0.5.14 discovers modern `%LOCALAPPDATA%\Claude-Data\claude_<publisher>\` profiles alongside legacy `Claude-3p` / `Claude` roots. Session discovery, storage unification, Fast wrappers and prompt blocking share these roots; the watcher attaches profiles created after startup.
 
-Validated against Desktop `18.35363.0.0` and bundled CLI `2.1.335`, including native feature combinations, ASAR integrity and prompt edits. The extracted prewarm function and shared exports are matched structurally while preserving organization policy and launcher checks. See [Windows compatibility validation](docs/windows-compatibility.md) for reproducible checks.
+Validated against Desktop `18.35363.2.0` and bundled CLI `2.1.335`, including native feature combinations, ASAR integrity and prompt edits. The extracted prewarm function and shared exports are matched structurally while preserving organization policy and launcher checks. See [Windows compatibility validation](docs/windows-compatibility.md) for reproducible checks.
 
 ## Disclaimer
 

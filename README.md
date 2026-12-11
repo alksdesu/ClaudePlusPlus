@@ -76,9 +76,9 @@ npx tauri build
 
 ## Windows 18.x 适配
 
-0.5.13 支持新版 `%LOCALAPPDATA%\Claude-Data\claude_<包发布者>\` 数据目录，同时保留旧版 `Claude-3p` / `Claude` 的发现与还原。会话扫描、存储归一、Fast wrapper、提示词屏蔽共用目录发现；守护线程也会接入运行后新出现的目录。
+0.5.14 支持新版 `%LOCALAPPDATA%\Claude-Data\claude_<包发布者>\` 数据目录，同时保留旧版 `Claude-3p` / `Claude` 的发现与还原。会话扫描、存储归一、Fast wrapper、提示词屏蔽共用目录发现；守护线程也会接入运行后新出现的目录。
 
-已针对本机 Desktop `18.35363.0.0`、内置 CLI `2.1.335` 验证原生功能组合、ASAR 完整性和提示词覆写。新版预热函数及共享模块导出按结构识别，组织策略和 launcher 检查保留。详细验证步骤见 [Windows 兼容性验证](docs/windows-compatibility.md)。
+已针对本机 Desktop `18.35363.2.0`、内置 CLI `2.1.335` 验证原生功能组合、ASAR 完整性和提示词覆写。新版预热函数及共享模块导出按结构识别，组织策略和 launcher 检查保留。详细验证步骤见 [Windows 兼容性验证](docs/windows-compatibility.md)。
 
 ## 免责
 
