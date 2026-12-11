@@ -233,6 +233,7 @@ struct JsonlProbe {
     first_user_text: Option<String>,
     first_timestamp: Option<String>,
     first_message_uuid: Option<String>,
+    first_message_session_id: Option<String>,
     first_is_compact_boundary: bool,
 }
 
@@ -302,6 +303,8 @@ fn probe_jsonl_head(path: &Path) -> JsonlProbe {
         {
             if let Some(uuid) = value.get("uuid").and_then(|v| v.as_str()) {
                 probe.first_message_uuid = Some(uuid.to_string());
+                probe.first_message_session_id =
+                    value.get("sessionId").and_then(|v| v.as_str()).map(String::from);
                 probe.first_is_compact_boundary =
                     value.get("subtype").and_then(|v| v.as_str()) == Some("compact_boundary");
             }
@@ -397,10 +400,11 @@ fn uf_union(uf: &mut [usize], a: usize, b: usize) {
 }
 
 /// 同一逻辑会话的血缘统一判据：文件 X 的首条消息 uuid 出现在文件 Y 里即同组。
-/// fork（rewind/resume）把公共前缀整段复制，首条消息 uuid 天然相同（头部即证）；
+/// rewind/resume 把公共前缀整段复制、沿用自身 sessionId，首条消息 uuid 天然相同（头部即证）；
 /// compact 续接则把 compact_boundary 行写进母文件中部后从它开始复制，boundary 的
 /// 位置无规律，需对候选文件做全文流式搜索——仅 compact 开头的文件触发。
-fn assign_groups(sessions: &mut [CliSession], probes: &[(Option<String>, bool)]) {
+/// fork 复制源会话当前缀、首条仍带源 sessionId，是独立会话，单独成组不并入源。
+fn assign_groups(sessions: &mut [CliSession], probes: &[(Option<String>, bool, Option<String>)]) {
     let mut buckets: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
     for (i, session) in sessions.iter().enumerate() {
         buckets.entry(session.project_dir.clone()).or_default().push(i);
@@ -409,8 +413,17 @@ fn assign_groups(sessions: &mut [CliSession], probes: &[(Option<String>, bool)])
         let n = indices.len();
         let mut uf: Vec<usize> = (0..n).collect();
 
+        // 首条消息带的是别的会话的 sessionId = fork 复制了源前缀，独立会话不参与归并
+        let forked: Vec<bool> = indices
+            .iter()
+            .map(|&gi| probes[gi].2.as_deref().is_some_and(|sid| sid != sessions[gi].session_id))
+            .collect();
+
         let mut by_first: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for (local, &gi) in indices.iter().enumerate() {
+            if forked[local] {
+                continue;
+            }
             if let Some(first) = probes[gi].0.as_deref() {
                 if let Some(&seen) = by_first.get(first) {
                     uf_union(&mut uf, local, seen);
@@ -421,12 +434,12 @@ fn assign_groups(sessions: &mut [CliSession], probes: &[(Option<String>, bool)])
         }
 
         for (local, &gi) in indices.iter().enumerate() {
-            if !probes[gi].1 {
+            if !probes[gi].1 || forked[local] {
                 continue;
             }
             let Some(boundary) = probes[gi].0.as_deref() else { continue };
             for other in 0..n {
-                if other == local || uf_find(&mut uf, other) == uf_find(&mut uf, local) {
+                if other == local || forked[other] || uf_find(&mut uf, other) == uf_find(&mut uf, local) {
                     continue;
                 }
                 if bridged(&sessions[indices[other]].jsonl_path, boundary) {
@@ -436,6 +449,10 @@ fn assign_groups(sessions: &mut [CliSession], probes: &[(Option<String>, bool)])
         }
 
         for (local, &gi) in indices.iter().enumerate() {
+            if forked[local] {
+                sessions[gi].group_id = sessions[gi].session_id.clone();
+                continue;
+            }
             let root = indices[uf_find(&mut uf, local)];
             let key = probes[root]
                 .0
@@ -486,7 +503,7 @@ pub fn scan_cli_sessions(registered: &RegisteredIndex) -> Vec<CliSession> {
         return Vec::new();
     };
     let mut sessions = Vec::new();
-    let mut probes: Vec<(Option<String>, bool)> = Vec::new();
+    let mut probes: Vec<(Option<String>, bool, Option<String>)> = Vec::new();
     let Ok(project_dirs) = fs::read_dir(&projects) else {
         return Vec::new();
     };
@@ -515,7 +532,7 @@ pub fn scan_cli_sessions(registered: &RegisteredIndex) -> Vec<CliSession> {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
             let probe = probe_jsonl_head(&path);
-            probes.push((probe.first_message_uuid, probe.first_is_compact_boundary));
+            probes.push((probe.first_message_uuid, probe.first_is_compact_boundary, probe.first_message_session_id));
             sessions.push(CliSession {
                 session_id: stem.to_string(),
                 jsonl_path: path,
@@ -685,9 +702,9 @@ mod tests {
         )
     }
 
-    fn probe_pair(path: &Path) -> (Option<String>, bool) {
+    fn probe_triple(path: &Path) -> (Option<String>, bool, Option<String>) {
         let probe = probe_jsonl_head(path);
-        (probe.first_message_uuid, probe.first_is_compact_boundary)
+        (probe.first_message_uuid, probe.first_is_compact_boundary, probe.first_message_session_id)
     }
 
     #[test]
@@ -759,7 +776,7 @@ mod tests {
         ];
         let probes: Vec<_> = [&root, &fork, &compact, &other, &orphan]
             .iter()
-            .map(|p| probe_pair(p))
+            .map(|p| probe_triple(p))
             .collect();
         assign_groups(&mut sessions, &probes);
 
@@ -780,6 +797,39 @@ mod tests {
     }
 
     #[test]
+    fn forked_session_with_copied_prefix_stays_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = write_jsonl(
+            dir.path(),
+            "src",
+            &[msg_line("src", "m1", None, "起点"), msg_line("src", "m2", Some("m1"), "继续")],
+        );
+        // fork 整段复制 src 前缀（首条仍带 src 的 sessionId），再接自己的新对话
+        let forked = write_jsonl(
+            dir.path(),
+            "forked",
+            &[
+                msg_line("src", "m1", None, "起点"),
+                msg_line("src", "m2", Some("m1"), "继续"),
+                msg_line("forked", "m3", Some("m2"), "分叉后的新对话"),
+            ],
+        );
+        let mut sessions = vec![
+            session_stub("src", src.clone()),
+            session_stub("forked", forked.clone()),
+        ];
+        let probes: Vec<_> = [&src, &forked].iter().map(|p| probe_triple(p)).collect();
+        assign_groups(&mut sessions, &probes);
+        let group_of = |stem: &str| {
+            sessions.iter().find(|s| s.session_id == stem).unwrap().group_id.clone()
+        };
+        // 首条 uuid 与 src 相同，但首条 sessionId 指向 src：fork 独立成组，不并入源
+        assert_ne!(group_of("src"), group_of("forked"));
+        assert_eq!(group_of("forked"), "forked");
+        assert!(!group_of("src").is_empty());
+    }
+
+    #[test]
     fn quoted_uuid_in_message_body_does_not_bridge() {
         let dir = tempfile::tempdir().unwrap();
         // 正文里讨论 uuid "c1" 的会话：JSON 转义使 "uuid":"c1" 变成 \"uuid\":\"c1\"，不得误桥
@@ -794,7 +844,7 @@ mod tests {
             &[boundary_line("c1", "m9")],
         );
         let mut sessions = vec![session_stub("chatter", chatter.clone()), session_stub("compact", compact.clone())];
-        let probes: Vec<_> = [&chatter, &compact].iter().map(|p| probe_pair(p)).collect();
+        let probes: Vec<_> = [&chatter, &compact].iter().map(|p| probe_triple(p)).collect();
         assign_groups(&mut sessions, &probes);
         assert_ne!(sessions[0].group_id, sessions[1].group_id);
     }
