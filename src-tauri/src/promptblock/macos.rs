@@ -403,12 +403,15 @@ fn describe(install: &Installation, store: &Path) -> Result<InstallStatus> {
     };
     let bytes = contents(&source)?;
     status.cli_version = Some(version(&bytes)?);
-    match plan_edits(
+    let validation = plan_edits(
         &bytes,
         &profile(status.cli_version.as_deref().unwrap_or_default()),
-    ) {
-        Ok((_, hits)) => {
-            status.segment_hits = hits;
+    ).and_then(|(_, hits)| {
+        status.segment_hits = hits;
+        bun::validate_snapshots(&bytes)
+    });
+    match validation {
+        Ok(()) => {
             if old.is_some() {
                 status.state = "legacy";
                 status.applied_at = Some("已有 heron 屏蔽".into());
@@ -668,6 +671,28 @@ mod tests {
         restore_at(&installation, &store).unwrap();
         assert_eq!(hash(&target).unwrap(), before);
         verify(&target_unit).unwrap();
+    }
+
+    #[test]
+    fn matching_text_without_supported_snapshots_is_not_installable() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        let mut bytes = vec![0xcf, 0xfa, 0xed, 0xfe];
+        bytes.resize(32, 0);
+        bytes.extend_from_slice(b"// Version: 2.1.335\n");
+        for needle in NEEDLES {
+            for _ in 0..needle.min_hits {
+                bytes.extend_from_slice(needle.text.as_bytes());
+                bytes.push(b'\n');
+            }
+        }
+        bytes.resize(1024 * 1024 + 1, b' ');
+        fs::write(&binary, bytes).unwrap();
+        let install = Installation { id: "fixture".into(), kind: "fixture".into(), binary };
+        let status = describe(&install, &dir.path().join("store")).unwrap();
+        assert_eq!(status.state, "unsupported");
+        assert_eq!(status.segment_hits.len(), 9);
+        assert!(status.note.unwrap().contains("Bun"));
     }
 
     #[test]

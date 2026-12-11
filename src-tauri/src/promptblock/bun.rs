@@ -170,6 +170,9 @@ fn snapshot_reader<'a>(source: &'a str, reader: &Regex) -> Result<Option<regex::
         if caps["arg"] != caps["messages"] || caps["snapshot"] != caps["check"] {
             continue;
         }
+        if caps.name("filter").is_some() != caps.name("filter_end").is_some() {
+            continue;
+        }
         let predicate = Regex::new(&format!(
             r#"function {}\((?P<arg>[\w$]+)\)\{{return (?P<a>[\w$]+)\.type==="attachment"&&(?P<b>[\w$]+)\.attachment\.type==="prompt_snapshot"\}}"#,
             regex::escape(&caps["predicate"]),
@@ -186,13 +189,12 @@ fn snapshot_reader<'a>(source: &'a str, reader: &Regex) -> Result<Option<regex::
 fn reader_pattern() -> Result<Regex> {
     Ok(Regex::new(concat!(
         r"(?P<prefix>function [\w$]+\((?P<arg>[\w$]+)\)\{let (?P<snapshot>[\w$]+)=",
-        r"(?P<messages>[\w$]+)\.findLast\((?P<predicate>[\w$]+)\)\?\.attachment;)",
+        r#"(?:(?P<filter>[\w$]+)\()?(?P<messages>[\w$]+)(?P<filter_end>,"prompt_snapshot"\))?\.findLast\((?P<predicate>[\w$]+)\)\?\.attachment;)"#,
         r"if\((?P<check>[\w$]+)===void 0\)return;",
     ))?)
 }
 
-pub(super) fn refresh_snapshots(data: &mut [u8]) -> Result<()> {
-    let graph = graph(data)?;
+fn snapshot_changes<'a>(data: &[u8], graph: &'a Graph) -> Result<Vec<(&'a Module, String)>> {
     let mut changed = Vec::new();
     let getter = Regex::new(
         r#"function ([\w$]+)\(\)\{let [\w$]+=[\w$]+\(\)\?\.[tx]engu_heron_brook;[^\n]{0,500}?return null\}"#,
@@ -241,6 +243,21 @@ pub(super) fn refresh_snapshots(data: &mut [u8]) -> Result<()> {
             && matches!((snapshot_count, reader_writes), (4, 1) | (3, 0)),
         "提示词快照模块未适配：消费入口 {getter_count}，读取入口 {reader_count}，写入入口 {snapshot_count}"
     );
+    let required = changed.iter().filter(|(module, source)| source.len() > module.length)
+        .try_fold(0usize, |sum, (_, source)| sum.checked_add(source.len() + 1).context("提示词模块长度溢出"))?;
+    ensure!(required <= graph.arena_size, "预链接空闲区不足");
+    Ok(changed)
+}
+
+pub(super) fn validate_snapshots(data: &[u8]) -> Result<()> {
+    let graph = graph(data)?;
+    snapshot_changes(data, &graph)?;
+    Ok(())
+}
+
+pub(super) fn refresh_snapshots(data: &mut [u8]) -> Result<()> {
+    let graph = graph(data)?;
+    let changed = snapshot_changes(data, &graph)?;
     let mut arena = graph.arena;
     for (module, source) in changed {
         if source.len() <= module.length {
@@ -277,9 +294,12 @@ mod tests {
     #[test]
     fn reader_is_recognized_independently_of_snapshot_writes() {
         let pattern = reader_pattern().unwrap();
-        for source in [READER.to_string(), format!("{READER}const value={{{SNAPSHOT}systemPrompt:[]}};")] {
+        for source in [READER.to_string(), format!("{READER}const value={{{SNAPSHOT}systemPrompt:[]}};"), READER.replace("rows.findLast", "filtered(rows,\"prompt_snapshot\").findLast")] {
             let caps = snapshot_reader(&source, &pattern).unwrap().unwrap();
             assert_eq!(&caps["snapshot"], "snapshot");
+        }
+        for input in ["filtered(other,\"prompt_snapshot\")", "filtered(rows,\"model\")", "filtered(rows", "rows,\"prompt_snapshot\")"] {
+            assert!(snapshot_reader(&READER.replace("rows.findLast", &format!("{input}.findLast")), &pattern).unwrap().is_none());
         }
         assert!(snapshot_reader(&format!("{READER}{READER}"), &pattern).is_err());
         for (old, new) in [

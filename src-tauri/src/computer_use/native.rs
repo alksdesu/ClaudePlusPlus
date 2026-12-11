@@ -50,7 +50,7 @@ pub fn status() -> Result<NativeStatus> {
         selection = super::macos::selection_at(std::path::Path::new(&installation.app_path))?;
     }
     #[cfg(windows)]
-    if matches!(installation.state.as_str(), "installed" | "available") {
+    if matches!(installation.state.as_str(), "installed" | "available" | "upgradeAvailable") {
         selection = super::windows::selection_at()?;
     }
     let mut supported = Vec::new();
@@ -122,41 +122,63 @@ pub(super) mod catalogs {
         (
             "zh-Hans.json",
             include_bytes!("resources/zh-Hans.json"),
-            "007a0c928759f2a0c7b53154d8b22bbbb36288079182b99fba6a0ac57ce159c0",
+            "02b84fb6f459b94003d470a8a6036fe03bca438d03e01bd370974ca00c3e1426",
         ),
         (
             "zh-Hant.json",
             include_bytes!("resources/zh-Hant.json"),
-            "39e36d0c11bd2a8c430c3a9def80abe58e1c526c32733cc32a599aa83708392f",
+            "2c0f72d9561a1c6bddae7c15114047f76dfbeed0832778134afd1df353d2a0f9",
         ),
         (
             "dynamic/zh-Hans.json",
             include_bytes!("resources/dynamic-zh-Hans.json"),
-            "8121dfdeb01237ec4b46a9d252d777da2ee2c5edcf35b885a76fc82810c09fb4",
+            "d63d052b24166fddb72f4d6fbcc613b7cf3c386a6baa25b42fb4496c9e05f02e",
         ),
         (
             "dynamic/zh-Hant.json",
             include_bytes!("resources/dynamic-zh-Hant.json"),
-            "761fe8c8c0bdf03c1aeb1c8c8eca17f8323bdb7dbd45a18dd22479ae4fd8ea5b",
+            "a462f778986552b9bd3e9709c6794fc2dff10a07671d8e4da6bedbf279a0bd85",
         ),
     ];
 
-    pub(in crate::computer_use) fn present(root: &Path) -> Result<bool> {
-        let mut found = 0;
-        for (relative, _, expected) in RESOURCES {
+    const PREVIOUS: [&str; 4] = [
+        "007a0c928759f2a0c7b53154d8b22bbbb36288079182b99fba6a0ac57ce159c0",
+        "39e36d0c11bd2a8c430c3a9def80abe58e1c526c32733cc32a599aa83708392f",
+        "8121dfdeb01237ec4b46a9d252d777da2ee2c5edcf35b885a76fc82810c09fb4",
+        "761fe8c8c0bdf03c1aeb1c8c8eca17f8323bdb7dbd45a18dd22479ae4fd8ea5b",
+    ];
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::computer_use) enum State { Absent, Current, Legacy }
+
+    pub(in crate::computer_use) fn classify(hashes: &[Option<String>]) -> Result<State> {
+        ensure!(hashes.len() == RESOURCES.len(), "中文词典数量不符");
+        let count = hashes.iter().filter(|hash| hash.is_some()).count();
+        if count == 0 { return Ok(State::Absent); }
+        ensure!(count == RESOURCES.len(), "中文词典只安装了一部分");
+        if hashes.iter().zip(RESOURCES).all(|(digest, (_, _, expected))| digest.as_deref() == Some(*expected)) {
+            return Ok(State::Current);
+        }
+        ensure!(hashes.iter().zip(PREVIOUS).all(|(digest, expected)| digest.as_deref() == Some(expected)), "中文词典版本混合或校验失败");
+        Ok(State::Legacy)
+    }
+
+    pub(in crate::computer_use) fn state(root: &Path) -> Result<State> {
+        let mut hashes = Vec::new();
+        for (relative, _, _) in RESOURCES {
             let path = root.join(relative);
             if !path.try_exists()? {
+                hashes.push(None);
                 continue;
             }
             ensure!(!fs::symlink_metadata(&path)?.is_symlink(), "语言包不允许是符号链接");
-            ensure!(hash(&fs::read(path)?) == *expected, "官方语言资源校验失败：{relative}");
-            found += 1;
+            hashes.push(Some(hash(&fs::read(path)?)));
         }
-        ensure!(
-            found == 0 || found == RESOURCES.len(),
-            "中文词典只安装了一部分"
-        );
-        Ok(found > 0)
+        classify(&hashes)
+    }
+
+    pub(in crate::computer_use) fn present(root: &Path) -> Result<bool> {
+        Ok(state(root)? != State::Absent)
     }
 
     pub(in crate::computer_use) fn install(root: &Path, boundary: &Path) -> Result<()> {
@@ -173,6 +195,29 @@ pub(super) mod catalogs {
             fs::write(path, bytes)?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn complete_catalog_generations_are_upgradeable_but_mixed_or_unknown_files_are_rejected() {
+            let current: Vec<_> = RESOURCES.iter().map(|(_, bytes, expected)| {
+                assert_eq!(hash(bytes), *expected);
+                Some(expected.to_string())
+            }).collect();
+            let legacy: Vec<_> = PREVIOUS.iter().map(|digest| Some(digest.to_string())).collect();
+            assert_eq!(classify(&current).unwrap(), State::Current);
+            assert_eq!(classify(&legacy).unwrap(), State::Legacy);
+            assert_eq!(classify(&vec![None; 4]).unwrap(), State::Absent);
+            for i in 0..4 {
+                for replacement in [None, Some("unknown".into()), legacy[i].clone()] {
+                    let mut broken = current.clone();broken[i] = replacement;
+                    assert!(classify(&broken).is_err());
+                }
+            }
+        }
     }
 }
 
@@ -226,18 +271,15 @@ pub(super) mod language {
         } else { false };
         if !active { return Ok(false); }
         let root = app.join("Contents/Resources/ion-dist/i18n");
-        for (relative, _, expected) in RESOURCES {
+        for (relative, _, _) in RESOURCES {
             let path = root.join(relative);
             ensure!(
                 path.canonicalize()?.starts_with(app.canonicalize()?)
                     && !fs::symlink_metadata(&path)?.is_symlink(),
                 "语言包路径越界"
             );
-            ensure!(
-                hash(&fs::read(path)?) == *expected,
-                "官方语言资源校验失败：{relative}"
-            );
         }
+        ensure!(super::catalogs::present(&root)?, "中文词典缺失");
         Ok(true)
     }
 
