@@ -16,16 +16,16 @@ Desktop keeps Code session metadata separately for every account and organizatio
 
 | Feature | What it does |
 |---|---|
-| Unify storage | Merges every account and organization into one pool, so switching channels or accounts no longer changes the list. Original folders are backed up and can be restored |
+| Unify storage | Windows keeps separate Code directories and offers a repair for legacy junctions. Cowork and macOS retain storage unification and backups |
 | Shared sessions | Register CLI sessions in Desktop and keep chatting; unregister them and `claude -r` still works in the CLI. Transcripts are never copied |
-| Branch grouping | Folds the branches created by rewind, resume and compact into one group, and shows and registers only the latest by default |
+| Branch grouping | Groups rewind, resume and compact continuations and shows and registers the latest by default. Each fork keeps its own group, including later compactions |
 | Codex import | Turns Codex-only conversations into Claude transcripts without duplicates on re-import; Codex's own sessions stay untouched |
 | Preview | Click a session for a read-only preview; large sessions load only the last 300 messages |
 | Delete and clean up | Delete a session on both sides, or clear the deletion markers Desktop leaves behind. Deleted transcripts go to the recycle bin |
-| Fast Mode | Makes an API-key Desktop request Fast by default. The key itself must be entitled to fast |
+| Fast Mode | Toggle Fast in the model menu. Availability depends on the model, account and provider |
 | Prompt blocking | Blanks the restriction prompts Claude Code injects, leaving behavior guidance alone; covers bundled, native and npm CLIs on Windows and macOS, with restoration |
 | Native features | Turns on features Desktop ships but keeps off in API-key mode; see below |
-| Tray daemon | Unifies new channels and accounts as they appear, and puts Fast Mode back after Desktop or CLI updates |
+| Tray daemon | Unifies supported pools, skips Windows Code directories, and puts Fast Mode back after Desktop or CLI updates |
 
 ## Native features
 
@@ -47,23 +47,37 @@ Desktop keeps Code session metadata separately for every account and organizatio
 ## Getting started
 
 1. Download from [Releases](https://github.com/alksdesu/ClaudePlusPlus/releases/latest). On Windows use the installer or the portable exe; on macOS (Apple silicon) open `Claude++.app`, which is unsigned, so right-click → Open the first time.
-2. Quit Claude Desktop completely. Every write is refused while it runs.
-3. 存储归一 (Unify storage): unify in one click.
+2. Check that your sessions are saved before quitting Claude Desktop completely. If a save warning is visible, keep the window open and back up unsaved content first.
+3. Check 存储归一 (Unify storage). On Windows, use 修复保存目录 (Repair save directories) if a directory is marked 待修复. Unify other supported pools as needed.
 4. Claude 会话 (Claude sessions): select CLI sessions and register them, then open the project in Desktop to continue.
 5. Codex 导入 (Codex import): migrate in one click (quit Codex first), then register the results under Claude 会话.
 6. Fast Mode: install; the bottom of the page shows whether recent replies actually ran fast.
 7. 功能增强 (Native features): pick the native features you want and apply.
 
-Install the model menu's native Fast toggle on 功能增强 (Native features). The Fast Mode tab manages the CLI wrapper and its automatic repair. Older Windows Desktop builds also support a renderer patch from the Fast Mode tab; it cannot coexist with the native toggle, so follow the prompts in the app to switch.
+### Fast Mode on Claude Desktop 18 and 19 for Windows
 
-The Fast Mode wrapper supports official API keys and token authentication through custom gateways, skipping Claude Code's client-side organization eligibility and network availability checks by default. Check `usage.speed` in session replies for the actual speed; gateways such as OpenRouter apply their own upstream routing rules.
+To upgrade from Claude++ 0.5.17 to 0.5.18, save your sessions and quit Desktop completely. Open Fast Mode in the new Claude++ build, click 升级 Fast 补丁 (Upgrade Fast patch), and approve the Windows administrator prompt if it appears. For a first install, click 安装 Fast 补丁 (Install Fast patch). You can also keep your selections in 功能增强 (Native features) and click 应用更改 (Apply changes). Both pages manage the same switch. Restoring Fast alone keeps your other features in place.
+
+On Windows builds with packaged UI assets, the patch stops Desktop from adding `CLAUDE_CODE_DISABLE_FAST_MODE=1` by default to local third-party Code sessions. If the launch arguments omit Fast, Desktop uses your saved preference and passes it to the SDK. An explicit choice to turn Fast off takes precedence. Managed policies, managed launchers and remote sessions retain their settings.
+
+Version 0.5.18 follows [Anthropic’s gateway guidance](https://code.claude.com/docs/en/fast-mode#use-fast-mode-behind-proxies-and-llm-gateways) for the Fast availability check. Local Code sessions using a third-party gateway get `CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK=1` for token-only authentication or `CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS=1` for API key authentication. The patch sets these variables only for the session process, without copying credentials or changing the global environment. If the API rejects Fast because your organization has disabled it, the CLI turns Fast off and retries at standard speed.
+
+Current Windows builds run the bundled CLI directly. Older Windows builds and macOS still use a launcher. Migration checks the old launcher and prompt records, preserving unfamiliar copies for review. Restart Desktop and select Fast in the model menu. Check the Fast Mode page for counts of unique replies, including Fable 5.2, or inspect a reply’s `usage.speed` for `fast` or `standard`.
+
+## Windows session save errors
+
+If Desktop shows `Couldn’t save this session`, check the active profile's `logs/main.log`. A `PlantDetectedError` pointing at a directory junction under `claude-code-sessions` means Desktop refused to write through that junction.
+
+修复保存目录 only handles junctions with a matching `.bak-<timestamp>` sibling and a known regular Code directory as the target. It copies and verifies the current contents, replaces the junction with a regular directory and keeps the original target and backup. Avoid running older Claude++ versions that could recreate the junction.
+
+Windows Code lists no longer sync automatically across profiles. Claude++ picks the target using log and directory modification times. Check the account and organization in Claude 会话 before making changes. For missing sessions, register existing CLI transcripts there or use `Help > Troubleshooting > Import Claude Code CLI Sessions` in Desktop. Directory repair cannot recover content that was never written to disk.
 
 ## Safety
 
 - Nothing is written while Desktop or Codex is running.
 - Unifying and migrating never modify transcripts; unifying keeps the original folders as `.bak-<timestamp>`; deletions go to the recycle bin.
 - Desktop is backed up in full before any change, patched and verified on a copy before replacement, and can be restored if something fails midway.
-- The Fast Mode wrapper changes only the local CLI launch environment; the server still handles billing and request authorization.
+- Fast can incur additional charges. The provider determines eligibility, billing and actual response speed.
 
 ## Build
 

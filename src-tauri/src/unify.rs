@@ -8,6 +8,9 @@ use serde::Serialize;
 use crate::discovery::{PoolCombo, PoolKind};
 use crate::link;
 
+#[cfg(windows)]
+mod code_dirs;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnifyPlan {
@@ -16,6 +19,9 @@ pub struct UnifyPlan {
     pub to_merge: Vec<PoolCombo>,
     pub already_unified: Vec<PoolCombo>,
     pub foreign_junctions: Vec<PoolCombo>,
+    /// Windows Desktop rejects reparse points at private Code directories.
+    pub private_dirs: bool,
+    pub repairable: Vec<PoolCombo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,9 +71,17 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-/// Pick the combo with the most sessions (tombstones break ties) as canonical;
-/// links are views of somewhere else, so they never win.
+/// Windows Code profiles keep independent directories. For linked pools,
+/// use the real directory with the most sessions (tombstones break ties).
 pub fn plan_unify(combos: &[PoolCombo], pool: PoolKind) -> Option<UnifyPlan> {
+    #[cfg(windows)]
+    if pool == PoolKind::Code {
+        return code_dirs::plan(combos);
+    }
+    plan_linked_pool(combos, pool)
+}
+
+fn plan_linked_pool(combos: &[PoolCombo], pool: PoolKind) -> Option<UnifyPlan> {
     let pool_combos: Vec<&PoolCombo> = combos.iter().filter(|c| c.pool == pool).collect();
     let canonical = pool_combos
         .iter()
@@ -102,6 +116,8 @@ pub fn plan_unify(combos: &[PoolCombo], pool: PoolKind) -> Option<UnifyPlan> {
         to_merge,
         already_unified,
         foreign_junctions,
+        private_dirs: false,
+        repairable: Vec::new(),
     })
 }
 
@@ -232,6 +248,9 @@ pub fn bak_name(org_id: &str) -> String {
 }
 
 pub fn apply_unify(plan: &UnifyPlan) -> Result<UnifyReport> {
+    if cfg!(windows) && plan.pool == PoolKind::Code {
+        bail!("Windows Code 会话必须使用普通目录，不能创建目录联接");
+    }
     if plan.canonical.is_junction {
         bail!("canonical 不能是链接");
     }
@@ -275,6 +294,12 @@ pub fn apply_unify(plan: &UnifyPlan) -> Result<UnifyReport> {
     Ok(report)
 }
 
+/// Resolve all paths from a fresh scan, never from frontend-supplied paths.
+#[cfg(windows)]
+pub fn repair_code_dirs(combos: &[PoolCombo]) -> Result<usize> {
+    code_dirs::repair(combos)
+}
+
 /// Remove the link and restore the newest `.bak-*` sibling.
 pub fn restore_combo(combo_path: &Path, org_id: &str) -> Result<()> {
     fs::symlink_metadata(combo_path).context("组合路径不存在")?;
@@ -298,7 +323,7 @@ pub fn restore_combo(combo_path: &Path, org_id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery::{list_combos, UserDataRoot, CODE_POOL};
+    use crate::discovery::{list_combos, UserDataRoot, AGENT_POOL};
 
     fn combo_at(dir: &Path, label: &str) -> Vec<PoolCombo> {
         let root = UserDataRoot {
@@ -310,14 +335,10 @@ mod tests {
     }
 
     fn seed(dir: &Path, acc: &str, org: &str, sessions: &[&str]) -> PathBuf {
-        let org_dir = dir.join(CODE_POOL).join(acc).join(org);
+        let org_dir = dir.join(AGENT_POOL).join(acc).join(org);
         fs::create_dir_all(&org_dir).unwrap();
         for s in sessions {
-            fs::write(
-                org_dir.join(format!("local_{s}.json")),
-                format!("{{\"sessionId\":\"local_{s}\",\"cliSessionId\":\"{s}\"}}"),
-            )
-            .unwrap();
+            fs::create_dir(org_dir.join(format!("local_{s}"))).unwrap();
         }
         org_dir
     }
@@ -332,18 +353,18 @@ mod tests {
         let small = seed(dir.path(), acc_b, org, &["s4"]);
 
         let combos = combo_at(dir.path(), "t");
-        let plan = plan_unify(&combos, PoolKind::Code).unwrap();
+        let plan = plan_unify(&combos, PoolKind::Agent).unwrap();
         assert!(paths_equal(&plan.canonical.path, &big));
         assert_eq!(plan.to_merge.len(), 1);
 
         let report = apply_unify(&plan).unwrap();
         assert_eq!(report.moved_entries, 1);
-        assert!(big.join("local_s4.json").exists());
+        assert!(big.join("local_s4").is_dir());
         assert!(link::is_link(&small));
 
         // second run sees the link and does nothing
         let combos = combo_at(dir.path(), "t");
-        let plan = plan_unify(&combos, PoolKind::Code).unwrap();
+        let plan = plan_unify(&combos, PoolKind::Agent).unwrap();
         assert!(plan.to_merge.is_empty());
         assert_eq!(plan.already_unified.len(), 1);
 
@@ -353,8 +374,8 @@ mod tests {
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert!(through.contains(&"local_s1.json".to_string()));
-        assert!(through.contains(&"local_s4.json".to_string()));
+        assert!(through.contains(&"local_s1".to_string()));
+        assert!(through.contains(&"local_s4".to_string()));
     }
 
     #[test]
@@ -367,13 +388,13 @@ mod tests {
         let small = seed(dir.path(), acc_b, org, &["s9"]);
 
         let combos = combo_at(dir.path(), "t");
-        let plan = plan_unify(&combos, PoolKind::Code).unwrap();
+        let plan = plan_unify(&combos, PoolKind::Agent).unwrap();
         apply_unify(&plan).unwrap();
 
         restore_combo(&small, org).unwrap();
         assert!(!link::is_link(&small));
-        assert!(small.join("local_s9.json").exists());
-        assert!(!small.join("local_s1.json").exists());
+        assert!(small.join("local_s9").exists());
+        assert!(!small.join("local_s1").exists());
     }
 
     #[test]

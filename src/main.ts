@@ -1,4 +1,4 @@
-import { rendererPresentation } from "./ui/fastmode";
+import { fastActions, legacyCliPresentation, rendererPresentation } from "./ui/fastmode";
 import { state } from "./state";
 import type { PoolKind, PoolCombo, CliSession, DiscoveryReport, UnifyPlan, DesktopSession, RunningDesktop, RegisterReport, UnregisterReport, DeleteReport, WrapperState, FastModeSettings, FastModeStatus, FastModeReport, PromptBlockStatus, ComputerUseStatus, WatchStatus, TombstoneInfo, CodexStatus, CodexSession, CodexMigrateReport, CodexFilter, SessionPreview, PurgeOutcome, AppState } from "./state";
 import { esc } from "./ui/text";
@@ -77,8 +77,15 @@ async function refresh() {
       invoke<RunningDesktop[]>("desktop_running"),
       invoke<WatchStatus>("watch_status"),
     ]);
+    const previousDir = displayedCodeDir();
     state.report = report;
     state.plans = plans;
+    if (previousDir !== displayedCodeDir()) {
+      state.selectedCli.clear();
+      state.selectedDesktop.clear();
+      state.deleteConfirm = null;
+      state.purgeConfirmOpen = false;
+    }
     state.running = running;
     state.watch = watch;
     state.scanError = null;
@@ -133,9 +140,19 @@ function anyDesktopRunning(): boolean {
   return state.running.some((r) => r.running);
 }
 
+function displayedCodeDir(): string {
+  return state.plans.find((p) => p.pool === "code")?.canonical.path ?? "";
+}
+
 /* ---------- 归一页 ---------- */
 
 function comboStatus(combo: PoolCombo, plan: UnifyPlan | undefined): { label: string; cls: string } {
+  if (plan?.privateDirs) {
+    if (plan.repairable.some((c) => c.path === combo.path)) return { label: "待修复", cls: "pill-pending" };
+    if (plan.foreignJunctions.some((c) => c.path === combo.path)) return { label: "需核对", cls: "pill-foreign" };
+    if (combo.path === plan.canonical.path) return { label: "当前会话目录", cls: "pill-canonical" };
+    return { label: "独立目录", cls: "pill-unified" };
+  }
   if (plan && combo.path === plan.canonical.path) return { label: "canonical", cls: "pill-canonical" };
   if (combo.isJunction) {
     const unified = plan?.alreadyUnified.some((c) => c.path === combo.path) ?? false;
@@ -149,8 +166,11 @@ function comboStatus(combo: PoolCombo, plan: UnifyPlan | undefined): { label: st
 function renderUnify(): string {
   const report = state.report!;
   const pending = state.plans.reduce((n, p) => n + p.toMerge.length, 0);
+  const code = state.plans.find((p) => p.privateDirs);
+  const noCodeDir = report.combos.some((c) => c.pool === "code") && !state.plans.some((p) => p.pool === "code");
+  const repairCount = code?.repairable.length ?? 0;
   const runningNote = anyDesktopRunning()
-    ? `<div class="banner banner-error">Desktop 开着，写操作已禁用，请先从托盘退出（${state.running
+    ? `<div class="banner banner-error">Desktop 运行时不能写入。若提示无法保存，请先保留窗口并备份未保存的内容，再退出 Desktop 重新扫描。（${state.running
         .filter((r) => r.running)
         .map((r) => esc(r.rootLabel))
         .join("、")}）</div>`
@@ -196,20 +216,23 @@ function renderUnify(): string {
       <div class="page-head">
         <div>
           <div class="eyebrow">存储归一</div>
-          <h1>渠道与账号共享同一会话池</h1>
-          <p class="lead">把各账号、各组织的会话合到一个池里，切渠道或换账号后列表不再变。原目录会先备份。</p>
+          <h1>会话目录与存储归一</h1>
+          <p class="lead">${code ? "Windows 的 Code 会话使用独立目录。根据 Desktop 日志和目录修改时间选择注册和注销的目标。Cowork 沙箱池仍可归一。" : "检查会话目录和归一状态。合并前会备份原目录。"}</p>
         </div>
         <div class="head-actions">
           <button class="btn btn-secondary" data-action="refresh">重新扫描</button>
           <button class="btn btn-primary" data-action="unify" ${
             pending === 0 || anyDesktopRunning() || state.busy ? "disabled" : ""
-          }>一键归一（${pending}）</button>
+          }>${code ? "归一 Cowork" : "一键归一"}（${pending}）</button>
         </div>
       </div>
       ${runningNote}
+      ${repairCount ? `<div class="banner banner-error"><span>旧版目录联接可能导致 Desktop 无法保存会话。修复会换成内容相同的普通目录，保留原目标和备份。</span>
+        <button class="btn btn-primary btn-small" data-action="repair-code-dirs" ${anyDesktopRunning() || state.busy ? "disabled" : ""}>修复保存目录（${repairCount}）</button></div>` : ""}
+      ${noCodeDir || code?.foreignJunctions.length ? '<div class="banner banner-error">发现无法核实的 Code 目录，Desktop 可能拒绝保存。请核对目录、链接目标与备份，这些目录不会被自动替换。</div>' : ""}
       ${
-        pending === 0
-          ? '<div class="banner">都已归一。以后出现新渠道或新账号，托盘守护会自动合并。</div>'
+        !code && !noCodeDir && pending === 0
+          ? '<div class="banner">目前没有需要归一的目录。</div>'
           : ""
       }
       ${poolCards}
@@ -475,8 +498,9 @@ function deleteBanner(): string {
 }
 
 function renderMigrate(): string {
+  const codeDir = state.plans.find((p) => p.privateDirs)?.canonical;
   const runningNote = anyDesktopRunning()
-    ? '<div class="banner banner-error">Desktop 开着，迁移已禁用，请先退出</div>'
+    ? '<div class="banner banner-error">Desktop 运行时不能迁移。请确认会话已保存后再退出。</div>'
     : "";
   const cliCount = state.selectedCli.size;
   const deskCount = state.selectedDesktop.size;
@@ -500,6 +524,7 @@ function renderMigrate(): string {
         </div>
       </div>
       ${runningNote}
+      ${codeDir ? `<div class="banner">当前操作目录　${esc(codeDir.rootLabel)} · 账号 ${shortId(codeDir.accountId)} · 组织 ${shortId(codeDir.orgId)}</div>` : ""}
       ${purgeBanner()}
       ${deleteBanner()}
       <div class="migrate-grid">
@@ -876,6 +901,21 @@ function render() {
   renderedTab = state.tab;
 }
 
+async function repairCodeDirs() {
+  if (state.busy || anyDesktopRunning()) return;
+  state.busy = true;
+  render();
+  try {
+    const count = await invoke<number>("repair_code_dirs");
+    toast(count ? `已修复 ${count} 个会话目录，原目标及备份已保留` : "没有可修复的目录联接");
+  } catch (error) {
+    toast(String(error), true);
+  } finally {
+    state.busy = false;
+    await refresh();
+  }
+}
+
 async function doUnify() {
   state.busy = true;
   render();
@@ -900,6 +940,7 @@ async function doRegister() {
   try {
     const ids = registerableSelection();
     const reports = await invoke<RegisterReport[]>("register_sessions", {
+      expectedCodeDir: displayedCodeDir(),
       sessionIds: ids,
       policy: "skip",
     });
@@ -932,6 +973,7 @@ async function doPurge(deleteTranscripts: boolean) {
   render();
   try {
     const outcomes = await invoke<PurgeOutcome[]>("purge_tombstones", {
+      expectedCodeDir: displayedCodeDir(),
       fileNames: state.tombstones.map((t) => t.fileName),
       deleteTranscripts,
     });
@@ -961,6 +1003,7 @@ async function doDelete() {
   render();
   try {
     const reports = await invoke<DeleteReport[]>("delete_sessions", {
+      expectedCodeDir: displayedCodeDir(),
       cliSessionIds: side === "cli" ? cliDeleteTargets().map((s) => s.sessionId) : [],
       metadataFiles: side === "desktop" ? [...state.selectedDesktop] : [],
     });
@@ -995,6 +1038,7 @@ async function doUnregister() {
   try {
     const files = [...state.selectedDesktop];
     const reports = await invoke<UnregisterReport[]>("unregister_sessions", {
+      expectedCodeDir: displayedCodeDir(),
       metadataFiles: files,
       hardDelete: false,
     });
@@ -1027,27 +1071,24 @@ function renderFastMode(): string {
   const fm = state.fastmode;
   const rendererNative = fm?.renderer.native === true;
   const macWrapper = fm?.msixPath == null && rendererNative;
+  const running = anyDesktopRunning() || !!(fm?.nativeFast && state.native?.installation.running);
+  const locked = state.busy || state.nativeScanning;
+  const actions = fm?.supported && fastActions(fm, locked || running);
   const head = `
       <div class="page-head">
         <div>
           <div class="eyebrow">Fast Mode</div>
-          <h1>让 API key 登录的 Desktop 也能 fast</h1>
-          <p class="lead">wrapper 让 API key 会话默认请求 Fast，是否真的 fast 看转录里的 usage.speed。</p>
+          <h1>管理 Fast Mode</h1>
+          <p class="lead">${fm?.nativeFast
+            ? "安装后，本机第三方 Code 会话可在模型菜单里选择 Fast。实际可用性和计费由服务端决定。"
+            : "wrapper 让 API key 会话默认请求 Fast，实际速度看转录里的 usage.speed。"}</p>
         </div>
         <div class="head-actions">
-          <button class="btn btn-secondary" data-action="refresh">重新扫描</button>
+          <button class="btn btn-secondary" data-action="refresh" ${locked ? "disabled" : ""}>重新扫描</button>
           ${
-            fm?.supported
-              ? `<button class="btn btn-secondary" data-action="fastmode-uninstall" ${
-                  anyDesktopRunning() ||
-                  state.busy ||
-                  (fm.wrapper !== "deployed" && fm.wrapper !== "outdated" && (rendererNative || (fm.renderer.state !== "patched" && fm.renderer.state !== "outdated")))
-                    ? "disabled"
-                    : ""
-                }>${rendererNative ? "还原 wrapper" : "还原官方"}</button>
-                <button class="btn btn-primary" data-action="fastmode-install" ${
-                  anyDesktopRunning() || state.busy ? "disabled" : ""
-                }>${rendererNative ? fm.settings.installed ? "修复 wrapper" : "安装 wrapper" : fm.settings.installed ? "修复 · 重新 patch" : "安装"}</button>`
+            actions
+              ? `<button class="btn btn-secondary" data-action="fastmode-uninstall" ${actions.uninstall.disabled ? "disabled" : ""}>${actions.uninstall.label}</button>
+                <button class="btn btn-primary" data-action="fastmode-install" ${actions.install.disabled ? "disabled" : ""}>${actions.install.label}</button>`
               : ""
           }
         </div>
@@ -1058,32 +1099,35 @@ function renderFastMode(): string {
   if (!fm.supported) {
     return `<div class="view">${head}<div class="banner">当前系统不支持。</div></div>`;
   }
-  const runningNote = anyDesktopRunning()
+  const runningNote = running
     ? '<div class="banner banner-error">Desktop 开着，请先退出再安装或还原</div>'
     : "";
-  const pendingNote = state.watch?.pendingFastmode
+  const pendingNote = state.watch?.pendingFastmode && fm.settings.auto && fm.settings.installed
     ? `<div class="banner">需要更新，Desktop 退出后会自动${
-        rendererNative ? "重新部署 wrapper" : "补上（会弹一次 UAC）"
+        fm.nativeFast ? "修复 Fast 补丁，可能需要管理员确认" : rendererNative ? "重新部署 wrapper" : "补上（会弹一次 UAC）"
       }</div>`
     : "";
   const failureNote = fm.settings.lastFailure
-    ? `<div class="banner banner-error">上次修复失败：${esc(fm.settings.lastFailure)}。同一版本不会再自动重试，可以手动点「修复」</div>`
+    ? `<div class="banner banner-error">上次修复失败：${esc(fm.settings.lastFailure)}。同一版本不会再自动重试，请核对组件状态后手动重试。</div>`
     : "";
   const wrapper = WRAPPER_META[fm.wrapper];
-  const renderer = rendererPresentation(fm.renderer);
+  const cli = fm.nativeFast ? legacyCliPresentation(fm.wrapper) : null;
+  const renderer = rendererPresentation(fm.renderer, fm.nativeFast);
   const anchorsNote =
-    fm.renderer.state === "mismatch"
-      ? `<span>未命中：${fm.renderer.missingAnchors.map(esc).join("、")} —— Desktop 代码结构变了，要等适配。wrapper 不受影响，会话仍默认 fast</span>`
+    fm.renderer.state === "mismatch" || fm.renderer.state === "unreadable"
+      ? `<span>${esc(fm.renderer.missingAnchors.join("、") || "无法核对 Desktop 文件，请重新扫描。")}</span>`
       : fm.renderer.state === "outdated"
-        ? "<span>这是旧版补丁，退出 Desktop 后点「修复」补上模型菜单里的开关</span>"
+        ? fm.nativeFast
+          ? "<span>旧版开关仍受默认禁用值影响。退出 Desktop 后点「升级 Fast 补丁」。</span>"
+          : "<span>这是旧版补丁，退出 Desktop 后点「修复」补上模型菜单里的开关</span>"
         : "";
   const total = fm.speed.fast + fm.speed.standard;
   const speedNote =
     total === 0
-      ? "最近的 API key 会话里还没有 Opus 5 / 4.8 的回复"
-      : `最近 ${fm.speed.sessions} 个 API key 会话里 Opus 5 / 4.8 的回复：<strong>fast ${fm.speed.fast}</strong> · standard ${fm.speed.standard}`;
+      ? "最近的第三方 Code 会话中还没有可统计的速度记录。"
+      : `最近 ${fm.speed.sessions} 个第三方 Code 会话中有 ${total} 条回复记录了速度，<strong>fast ${fm.speed.fast}</strong> · standard ${fm.speed.standard}`;
   const settings = fm.settings;
-  // 只列后端已确认生效的组件。
+  const watching = settings.installed && settings.auto;
   const patchedParts = [
     settings.patchedDesktopVersion ? `Desktop <span class="mono">${esc(settings.patchedDesktopVersion)}</span>` : "",
     settings.patchedCliVersion ? `CLI <span class="mono">${esc(settings.patchedCliVersion)}</span>` : "",
@@ -1105,7 +1149,9 @@ function renderFastMode(): string {
             <span>版本 <span class="mono">${esc(fm.desktopVersion ?? "—")}</span></span>
             ${
               rendererNative
-                ? `<span>模型菜单里的 Fast 开关在「功能增强」页安装。</span>
+                ? `${fm.nativeFast
+                    ? '<span>安装后，Desktop 不再给本机第三方 Code 会话默认写入 <span class="mono">CLAUDE_CODE_DISABLE_FAST_MODE=1</span>。手动关闭和组织策略仍然有效。</span><span>操作仅调整 Fast，保留其他原生功能。修改 Desktop 需要管理员确认，修改后的程序不再带官方签名。</span>'
+                    : "<span>模型菜单里的 Fast 开关在「功能增强」页安装。</span>"}
                    ${anchorsNote}<button class="btn btn-secondary" data-tab="features">去功能增强</button>`
                 : `${fm.renderer.file ? `<span>文件 <span class="mono">${esc(fm.renderer.file)}</span></span>` : ""}
                    ${fm.msixPath ? `<span class="mono">${esc(fm.msixPath)}</span>` : ""}
@@ -1115,14 +1161,14 @@ function renderFastMode(): string {
         </div>
         <div class="card">
           <div class="card-title">
-            <span>bundled CLI · wrapper</span>
-            <span class="pill ${wrapper.cls}">${wrapper.label}</span>
+            <span>${cli ? "内置 CLI" : "bundled CLI · wrapper"}</span>
+            <span class="pill ${cli?.cls ?? wrapper.cls}">${cli?.label ?? wrapper.label}</span>
           </div>
           <div class="card-meta">
             <span>版本 <span class="mono">${esc(fm.cliVersion ?? "—")}</span></span>
             ${fm.cliDir ? `<span class="mono">${esc(fm.cliDir)}</span>` : ""}
             ${
-              fm.wrapper === "deployed"
+              cli ? `<span>${cli.note}</span>` : fm.wrapper === "deployed"
                 ? `<span>官方 CLI 改名为 <span class="mono">${macWrapper ? "claude-real.app" : "claude-real.exe"}</span> 留在原处，内容没动</span>
                    ${
                      macWrapper
@@ -1139,28 +1185,24 @@ function renderFastMode(): string {
         <div class="card">
           <div class="card-title">
             <label class="toggle">
-              <input type="checkbox" data-action="fastmode-auto" ${settings.auto ? "checked" : ""} ${state.busy ? "disabled" : ""}/>
-              <span>Desktop / CLI 更新后自动${rendererNative ? "重新部署 wrapper" : "重新 patch"}</span>
+              <input type="checkbox" data-action="fastmode-auto" ${settings.auto ? "checked" : ""} ${locked ? "disabled" : ""}/>
+              <span>${fm.nativeFast ? "Desktop 更新后自动修复 Fast 补丁" : rendererNative ? "Desktop / CLI 更新后自动重新部署 wrapper" : "Desktop / CLI 更新后自动重新 patch"}</span>
             </label>
-            <span class="pill ${settings.installed ? "pill-registered" : "pill-pending"}">${settings.installed ? "已安装" : "未安装"}</span>
+            <span class="pill ${watching ? "pill-registered" : "pill-pending"}">${watching ? "守护已启用" : settings.auto ? "等待安装" : "守护已关闭"}</span>
           </div>
           <div class="card-meta">
-            <span>${settings.installed ? "还原官方后自动停止" : "安装后生效"}</span>
+            <span>${fm.nativeFast ? "自动修复可能需要管理员确认，移除 Fast 补丁后停止。" : settings.installed ? "还原官方后自动停止" : "安装后生效"}</span>
             ${settings.lastRepair ? `<span>上次修复 ${esc(settings.lastRepair)}</span>` : ""}
-            ${patchedParts.length ? `<span>已 patch：${patchedParts.join(" · ")}</span>` : ""}
+            ${!fm.nativeFast && patchedParts.length ? `<span>上次安装版本：${patchedParts.join(" · ")}</span>` : ""}
           </div>
         </div>
       </section>
       <section class="column-section">
-        <div class="eyebrow">验证是否真 fast</div>
+        <div class="eyebrow">实际回复速度</div>
         <div class="card">
           <div class="card-meta">
             <span>${speedNote}</span>
-            <span>${
-              rendererNative
-                ? "以转录里的 usage.speed 为准，状态栏的 Fast 标记不一定准。"
-                : "以转录里的 usage.speed 为准，状态栏的 Fast 标记有官方显示 bug。Opus 4.6 服务端已不给 fast，按钮对它不显示"
-            }</span>
+            <span>包含 Fable 和 Opus 等模型，按会话转录里的 usage.speed 统计，重复回复只计一次。</span>
           </div>
         </div>
       </section>
@@ -1168,16 +1210,29 @@ function renderFastMode(): string {
 }
 
 async function doFastMode(action: "install" | "uninstall") {
+  const fm = state.fastmode;
+  if (!fm || state.busy || state.nativeScanning || anyDesktopRunning()) return;
+  if (fastActions(fm, !!(fm.nativeFast && state.native?.installation.running))[action].disabled) return;
   state.busy = true;
   render();
   try {
     const report = await invoke<FastModeReport>(action === "install" ? "fastmode_install" : "fastmode_uninstall");
-    toast(`${report.wrapper}；${report.renderer}`);
+    if (fm.nativeFast) {
+      state.nativeDraft.fastModeStatus = action === "install";
+      state.nativeResult = null;
+      state.nativeActionError = null;
+      state.nativeConfirm = false;
+    }
+    toast([report.wrapper, report.renderer].filter(Boolean).join("；"));
   } catch (error) {
     toast(String(error), true);
   } finally {
-    state.busy = false;
-    await refresh();
+    try {
+      await refresh();
+    } finally {
+      state.busy = false;
+      render();
+    }
   }
 }
 
@@ -1308,6 +1363,7 @@ async function doComputerUse() {
 
 function featureView(): FeatureView {
   return { status: state.native, draft: state.nativeDraft, group: state.tab === "appearance" ? "appearance" : state.featureGroup, search: state.featureSearch,
+    nativeFastState: state.fastmode?.nativeFast ? state.fastmode.renderer.state : undefined,
     busy: state.busy, scanning: state.nativeScanning, error: state.nativeError ?? state.nativeActionError, identity: state.signingIdentity, confirm: state.nativeConfirm, result: state.nativeResult };
 }
 
@@ -1327,9 +1383,14 @@ async function refreshNative() {
   render();
   try {
     const result = await invoke<NativeStatus>("native_features_status");
+    if (state.nativeDirty && state.fastmode?.nativeFast && state.native && state.native.selection.fastModeStatus !== result.selection.fastModeStatus) {
+      state.nativeDraft.fastModeStatus = result.selection.fastModeStatus;
+      state.nativeConfirm = false;
+    }
     state.native = result;
     state.computerUse = result.installation;
     if (!state.nativeDirty) state.nativeDraft = { ...result.selection };
+    else state.nativeDirty = selectionChanged(state.nativeDraft, result.selection);
     if (!result.installation.identities.some(i => i.fingerprint === state.signingIdentity)) state.signingIdentity = result.installation.identities.length === 1 ? result.installation.identities[0].fingerprint : "";
   } catch (error) {
     state.nativeError = String(error);
@@ -1421,6 +1482,7 @@ app.addEventListener("click", (event) => {
       render();
     }
     if (action === "unify") void doUnify();
+    if (action === "repair-code-dirs") void repairCodeDirs();
     if (action === "register") void doRegister();
     if (action === "unregister") void doUnregister();
     if (action === "purge-open") {
@@ -1588,7 +1650,10 @@ for (const eventName of ["desktop-update", "desktop-update-error"]) {
     void refreshNative();
   });
 }
-void listen<string>("fastmode-error", (event) => toast(`Fast Mode 自动修复失败：${event.payload}`, true));
+void listen<string>("fastmode-error", (event) => {
+  toast(`Fast Mode 自动修复失败：${event.payload}`, true);
+  void refreshNative();
+});
 
 /* Maximize toggles can come from the drag region double-click or Win+arrow,
    so track real window state instead of assuming the button was the trigger. */

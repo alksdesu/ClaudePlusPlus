@@ -1,4 +1,44 @@
-# Windows Desktop 18.35363 / CLI 2.1.335
+# Windows Desktop 19.9903.1.0 / CLI 2.1.345
+
+## Fast Mode 升级
+
+从 Claude++ 0.5.17 升到 0.5.18 后，需要更新已安装的原生 Fast 补丁。
+
+1. 确认会话已保存并完全退出 Desktop，关闭旧版 Claude++。
+2. 在 0.5.18 的「Fast Mode」页点「升级 Fast 补丁」，或在「功能增强」页保留原功能组合，点「应用更改」。按需确认 Windows 管理员提示。两个入口共用安装记录，手动移除 Fast 后自动修复会停止。
+3. 重启 Desktop，在本机第三方 Code 会话的模型菜单中选择 Fast。单条回复以 `message.usage.speed` 为准，`fast` 表示加速，`standard` 表示标准速度。字段缺失时无法判断。「Fast Mode」页按回复去重汇总，菜单开关只能说明当前选择。
+
+0.5.18 保留 0.5.17 在 Windows Desktop 18.35363.2 和 19.9903.1 上的原生开关。Desktop 19 会把旧启动器判断为下载不完整并重新安装 CLI。原生补丁保留下载校验、`.payload` 和 `.verified`，直接使用内置 CLI。
+
+默认仅对本机第三方 Code 会话取消 Desktop 注入的 `CLAUDE_CODE_DISABLE_FAST_MODE=1`。启动参数未指定 Fast 时，0.5.18 使用 Desktop 已保存的偏好，并将选择同步给 SDK。明确的关闭选择和组织策略优先，保留 Cowork、SSH、WSL 和受管启动器的行为。
+
+### 网关认证与预检
+
+0.5.18 根据本机第三方 Code 网关的认证方式应用 [Claude Code 官方网关配置](https://code.claude.com/docs/en/fast-mode#use-fast-mode-behind-proxies-and-llm-gateways)。变量只设置在会话进程中，不复制凭证，不写入系统或用户全局环境。
+
+| 网关认证方式 | 会话环境变量 | 客户端行为 |
+|---|---|---|
+| 仅使用 `ANTHROPIC_AUTH_TOKEN` | `CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK=1` | 跳过仅凭 Token 无法完成的组织可用性预检 |
+| 使用 `ANTHROPIC_API_KEY` | `CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS=1` | 预检因网络或网关配置未能完成时允许尝试 Fast，仍尊重组织明确禁用的响应 |
+
+这两项只影响客户端预检，服务端仍决定 Fast 权限和计费。API 因组织禁用 Fast 而拒绝请求时，CLI 会关闭 Fast 并以标准速度重试。
+
+### 旧版启动器迁移
+
+若旧版留下两份不同的 CLI，先按提示词记录重建原文件并检查每一处差异。只有重建结果与当前 CLI 完全相同且已知规则可重现补丁，才迁移并更新记录。发现其他差异时保留两个文件。
+
+## Windows 会话与 CLI 兼容性
+
+2026-12-12 在 Windows x64 上验证 Claude++ 0.5.16。Desktop 使用 `Claude-3p`，同时保留的 `Claude-Data` 目录中有另一版 CLI。只读检查识别了 5 个原生功能入口和当前 Code 会话目录。Windows Code 目录继续独立存储。
+
+- 主进程配置增加了分支返回和模拟器配置。预热函数新增 `onHost` 参数。Fast 状态的元数据读取与界面变量分属不同函数。
+- 更新后若同一目录有两份逐字节相同的完整 CLI，识别为当前官方槽位未部署 wrapper。还原时拒绝用不同的旧副本覆盖完整的新文件。
+- 内置 CLI 2.1.345 及自定义 Node 目录中的 npm CLI 2.1.336 都能发现。两份临时副本分别验证 9 组 15 处和 9 组 35 处匹配、启动与逐字节还原。详见[内置提示词对比](../claude-code-injected-prompts.md)。
+- Rust release 测试通过 219 项，默认跳过 7 项专用样本测试。前端通过 33 项，TypeScript 检查通过。另行在样本上验证了 16 种主进程组合，以及 Desktop 副本中单项、全选、切换和完整还原。
+
+测试没有改写已安装的 Desktop 或 CLI，没有向模型发出真实请求。功能入口和文件校验通过不能证明云端权限、计费、实际回复速度或某轮会话的完整提示词。下面保留 18.x 的历史验证记录与通用操作步骤。
+
+## Windows Desktop 18.35363 / CLI 2.1.335
 
 验证日期：2026-12-04 至 2026-12-05（18.35363.0.0 结构适配）、2026-12-11（18.35363.2.0 只读回归）。适配版本：Claude++ 0.5.14。
 
@@ -40,6 +80,12 @@ cargo run --example compatibility_status
 ```
 
 报告包含会话数量、数据目录标签、Desktop / CLI 版本、Fast Mode、原生功能与提示词屏蔽状态，不打印聊天内容或账号标识。不进行注册、归一或补丁安装。
+
+## Code 会话无法保存
+
+在 Windows Desktop 19.9903.1.0 上复现过保存失败。日志中的 PlantDetectedError 指向旧版归一创建的组织目录联接，同一目录下的定时任务也可能写入失败。若仍有未保存的会话，请先保留窗口并备份内容。
+
+只读报告的 codeStorage 显示当前选用的配置、联接数和可修复数。Windows Code 目录不参与手动和托盘归一，pendingMerges 应为 0。Desktop 退出后，在「存储归一」点击「修复保存目录」，重新扫描并检查可修复数。来源不明的联接需要另行核对。最后在 Desktop 里确认会话能正常保存，并检查日志是否再次出现相同的新错误。
 
 ## 提示词真实副本测试
 

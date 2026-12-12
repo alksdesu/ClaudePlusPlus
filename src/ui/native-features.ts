@@ -1,4 +1,4 @@
-import type { ComputerUseStatus } from "../state";
+import type { ComputerUseStatus, RendererState } from "../state";
 import { esc } from "./text";
 import { renderDesktopUpdate, type DesktopUpdateStatus } from "./desktop-update";
 
@@ -45,7 +45,10 @@ export const features: Feature[] = [
   { id: "instruction-guide", name: "个性化指令引导", group: "appearance", description: "写个性化指令时给示例卡片。", detail: "指令本身已经能编辑，缺的是引导卡片的依赖。", reason: "组件移植待验证" },
 ];
 
-export function presented(f: Feature, platform?: string): Feature {
+export function presented(f: Feature, platform?: string, nativeFastState?: RendererState): Feature {
+  if (f.key === "fastModeStatus" && nativeFastState !== undefined) {
+    return { ...f, detail: "移除本机第三方 Code 会话默认的 Fast 禁用值，保留手动关闭和组织策略。实际速度见 Fast Mode 页。" };
+  }
   return platform === "windows" && f.windows ? { ...f, ...f.windows } : f;
 }
 export function selectedNames(selection: NativeSelection, platform?: string): string[] {
@@ -59,6 +62,7 @@ export function selectionSupported(selection: NativeSelection, supported: string
 }
 export interface FeatureView {
   status: NativeStatus | null;
+  nativeFastState?: RendererState;
   draft: NativeSelection;
   group: FeatureGroup;
   search: string;
@@ -77,15 +81,15 @@ export function canApply(v: FeatureView): boolean {
   if (s.update?.enabled && ["waitingForExit", "restoring", "awaitingUpdate", "waitingForReapply", "applying"].includes(s.update.phase)) return false;
   return s.installation.canInstall && (s.installation.requiresSigning === false || s.installation.identities.some(i => i.fingerprint === v.identity));
 }
-function featureCard(feature: Feature, v: FeatureView): string {
-  const f = presented(feature, v.status?.platform);
+function featureCard(f: Feature, v: FeatureView): string {
+  const upgrade = f.key === "fastModeStatus" && v.nativeFastState === "outdated";
   const installed = f.key ? v.status?.selection[f.key] === true : false;
   const supported = f.key ? v.status?.supportedFeatures.includes(f.key) === true : false;
   const pending = !!f.key && v.draft[f.key] !== installed;
-  const label = f.reason ? "待原生链路" : installed ? "已安装" : !v.status ? "待检测" : supported ? "可安装" : "当前未适配";
+  const label = f.reason ? "待原生链路" : upgrade ? "待升级" : installed ? "已安装" : !v.status ? "待检测" : supported ? "可安装" : "当前未适配";
   const disabled = v.busy || v.scanning || !supported;
   return `<article class="feature-card ${pending ? "feature-pending" : ""}" data-feature-id="${f.id}">
-    <div class="feature-heading"><span class="feature-glyph" aria-hidden="true">${f.group === "appearance" ? "Aa" : f.group === "interaction" ? "↗" : "⌘"}</span><span class="pill ${installed ? "pill-registered" : f.reason ? "pill-foreign" : "pill-pending"}">${label}</span></div>
+    <div class="feature-heading"><span class="feature-glyph" aria-hidden="true">${f.group === "appearance" ? "Aa" : f.group === "interaction" ? "↗" : "⌘"}</span><span class="pill ${installed && !upgrade ? "pill-registered" : f.reason ? "pill-foreign" : "pill-pending"}">${label}</span></div>
     <h2>${esc(f.name)}${f.experimental ? '<span class="feature-experiment">实验</span>' : ""}</h2><p>${esc(f.description)}</p>
     <details class="feature-detail"><summary>使用说明${f.reason ? "与限制" : ""}</summary><p>${esc(f.detail)}</p></details>
     <div class="feature-footer">${f.key ? `<label class="toggle"><input type="checkbox" data-native-feature="${f.key}" ${v.draft[f.key] ? "checked" : ""} ${disabled ? "disabled" : ""}/><span>${pending ? "待应用" : "加入功能组合"}</span></label>` : `<span class="dependency-note">${esc(f.reason ?? "")}</span>`}</div>
@@ -93,7 +97,7 @@ function featureCard(feature: Feature, v: FeatureView): string {
 }
 export function renderFeatures(v: FeatureView): string {
   const term = v.search.trim().toLocaleLowerCase();
-  const visible = features.map(f => presented(f, v.status?.platform)).filter(f => (v.group === "all" || f.group === v.group) && `${f.name} ${f.description} ${f.detail}`.toLocaleLowerCase().includes(term));
+  const visible = features.map(f => presented(f, v.status?.platform, v.nativeFastState)).filter(f => (v.group === "all" || f.group === v.group) && `${f.name} ${f.description} ${f.detail}`.toLocaleLowerCase().includes(term));
   const native = v.status?.installation;
   const dirty = !!v.status && selectionChanged(v.draft, v.status.selection);
   const chosen = selectedNames(v.draft, v.status?.platform);

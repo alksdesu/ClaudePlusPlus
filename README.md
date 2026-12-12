@@ -14,16 +14,16 @@ Desktop 按账号和组织分开存放 Code 会话的元数据。换个渠道或
 
 | 功能 | 说明 |
 |---|---|
-| 存储归一 | 把所有账号、组织的会话合到一个池里，切渠道、换账号后列表不变。原目录先备份，随时能还原 |
+| 存储归一 | Windows 的 Code 会话保留各自的普通目录，可修复旧版目录联接。Cowork 和 macOS 沿用原有的归一和备份机制 |
 | 会话互认 | CLI 会话注册到 Desktop 里接着聊；从 Desktop 注销后，CLI 照样能 `claude -r`。转录不复制 |
-| 分支归组 | rewind、resume、compact 产生的分支折叠成一组，默认只显示、只注册最新的一条 |
+| 分支归组 | rewind、resume 和 compact 续聊折叠成一组，默认只显示、注册最新的一条。fork 独立成组，后续压缩仍归到该分叉 |
 | Codex 导入 | 把 Codex 独有的对话转成 Claude 转录，重复导入不会多出副本，Codex 的会话本身不动 |
 | 会话预览 | 单击会话打开只读预览，大会话只加载最后 300 条 |
 | 删除与清理 | 两边一起删除会话，或清理 Desktop 留下的删除标记。删掉的转录进系统回收站 |
-| Fast Mode | 让 API key 登录的 Desktop 默认请求 Fast。前提是 key 本身有 fast 资格 |
+| Fast Mode | 在模型菜单中切换 Fast。实际可用性取决于模型、账号和服务端 |
 | 提示词屏蔽 | 抹掉 Claude Code 注入的限制类提示词段，行为引导不动；支持 Windows 和 macOS 的 Desktop 自带、原生安装与 npm CLI，随时还原 |
 | 原生功能 | 打开 Desktop 自带、但对 API key 模式关着的功能，见下节 |
-| 托盘守护 | 新渠道、新账号出现时自动归一；Desktop 或 CLI 更新后自动补上 Fast Mode |
+| 托盘守护 | 自动归一支持共享的会话池，跳过 Windows Code 目录。Desktop 或 CLI 更新后自动补上 Fast Mode |
 
 ## 原生功能
 
@@ -45,23 +45,37 @@ Desktop 按账号和组织分开存放 Code 会话的元数据。换个渠道或
 ## 上手
 
 1. 从 [Releases](https://github.com/alksdesu/ClaudePlusPlus/releases/latest) 下载。Windows 用安装包或免安装 exe；macOS（Apple 芯片）打开 `Claude++.app`，应用没有签名，第一次要右键 → 打开。
-2. 完全退出 Claude Desktop。Desktop 开着时，所有写操作都会被拒绝。
-3. 「存储归一」页一键归一。
+2. 确认会话已保存后，完全退出 Claude Desktop。若正在提示无法保存，请先保留窗口并备份未保存的内容。
+3. 在「存储归一」页检查目录。Windows 若显示「待修复」，点击「修复保存目录」。其他支持共享的会话池可按需归一。
 4. 「Claude 会话」页勾选 CLI 会话并注册，在 Desktop 里打开对应项目就能接着聊。
 5. 「Codex 导入」页一键迁移（先退出 Codex），再回「Claude 会话」页注册。
 6. 「Fast Mode」页点安装，页面底部能看到最近的回复有没有真的走 fast。
 7. 「功能增强」页勾选要装的原生功能，点「应用更改」。
 
-模型菜单里的原生 Fast 开关在「功能增强」页安装；「Fast Mode」页管理 CLI wrapper 和自动修复。较早的 Windows Desktop 仍支持「Fast Mode」页附带的界面补丁，它不能与原生开关叠加，切换时按页面提示操作。
+### Windows 版 Claude Desktop 18 和 19 的 Fast Mode
 
-Fast Mode wrapper 支持官方 API key 和自定义网关的 Token 认证，默认跳过 Claude Code 的客户端组织资格与网络可用性预检。实际速度以会话回复中的 `usage.speed` 为准；OpenRouter 等网关仍按各自的上游路由规则处理 Fast。
+从 Claude++ 0.5.17 升级到 0.5.18 时，保存会话并完全退出 Desktop，在新版 Claude++ 的「Fast Mode」页点「升级 Fast 补丁」，按需确认 Windows 管理员提示。首次使用点「安装 Fast 补丁」。也可以在「功能增强」页保留原有勾选，点「应用更改」。两个入口管理同一个原生开关，单独还原 Fast 会保留其他功能。
+
+在使用打包界面资源的 Windows Desktop 上，补丁默认移除本机第三方 Code 会话启动时 Desktop 添加的 `CLAUDE_CODE_DISABLE_FAST_MODE=1`。启动参数未指定 Fast 时，沿用 Desktop 已保存的偏好，并同步到 SDK。明确关闭 Fast 的选择优先，组织策略、受管启动器和远程会话的设置仍然生效。
+
+0.5.18 按[官方网关说明](https://code.claude.com/docs/en/fast-mode#use-fast-mode-behind-proxies-and-llm-gateways)处理本机第三方网关的 Fast 可用性预检。仅使用 Token 的网关设置 `CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK=1`，使用 API key 的网关设置 `CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS=1`。这些变量只作用于会话进程，不复制凭证，也不改全局环境。若 API 因组织禁用 Fast 而拒绝请求，CLI 会关闭 Fast 并以标准速度重试。
+
+新版 Windows 直接运行内置 CLI。旧版 Windows 和 macOS 继续使用启动器。升级时会核对旧启动器和提示词记录，无法确认来源的副本会保留并提示核对。重启 Desktop 后，在模型菜单里选择 Fast。查看「Fast Mode」页的回复统计，或查看单条回复的 `usage.speed`，其中 `fast` 表示加速，`standard` 表示标准速度。统计按回复去重，包含 Fable 5.2。
+
+## Windows 提示无法保存会话
+
+若 Desktop 提示 `Couldn’t save this session`，在当前配置的 `logs/main.log` 中查看失败原因。若同时出现 `PlantDetectedError` 且路径指向 `claude-code-sessions` 下的目录联接，新版 Desktop 会拒绝向该目录写入。
+
+「修复保存目录」只处理目标是已发现的 Code 普通目录且有同名 `.bak-<时间戳>` 备份的旧联接。修复会复制并校验联接目标的当前内容，再换成普通目录，保留原目标和旧备份。修复后请停用会自动重建联接的旧版 Claude++。
+
+不同配置的 Code 列表不再自动同步。Claude++ 根据各配置的日志和目录修改时间选择操作目录，请在「Claude 会话」核对账号和组织。如果仍有会话缺失，可在该页注册已有 CLI 转录，也可通过 Desktop 的 `Help > Troubleshooting > Import Claude Code CLI Sessions` 导入。没有落盘的内容无法靠目录修复恢复。
 
 ## 安全
 
 - Desktop 或 Codex 开着时拒绝写入。
 - 归一和迁移不改会话转录；归一前原目录保留为 `.bak-<时间戳>`；删除一律进回收站。
 - 改 Desktop 前先完整备份，在副本上改完并校验才替换，中途失败可以还原。
-- Fast Mode wrapper 只改变本机 CLI 的启动环境；服务端仍负责计费和请求权限检查。
+- Fast 可能产生额外费用。服务端决定权限、计费和实际响应速度。
 
 ## 构建
 

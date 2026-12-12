@@ -695,7 +695,10 @@ impl Installation {
                         "{} 已安装，去 Desktop 设置里打开",
                         super::updates::names(current).join("、")
                     );
-                    if current.chinese && Resources::open(&self.app)?.catalogs_need_upgrade()? {
+                    if fast_upgrade_needed(&self.app, current)? {
+                        s.state = "upgradeAvailable".into();
+                        s.message = "Fast 启动环境需要升级，应用更改可从备份重新安装".into();
+                    } else if current.chinese && Resources::open(&self.app)?.catalogs_need_upgrade()? {
                         s.state = "upgradeAvailable".into();
                         s.message = "官方中文资源有更新，应用更改可从备份升级".into();
                     }
@@ -783,6 +786,10 @@ impl Installation {
 
     fn apply(&self, selection: Selection) -> Result<String> {
         let _lock = self.lock()?;
+        self.apply_locked(selection)
+    }
+
+    fn apply_locked(&self, selection: Selection) -> Result<String> {
         ensure!(!running(&self.app)?, "Claude Desktop 正在运行，请先退出");
         ensure!(
             selection.mask() & !PLATFORM.supported() == 0,
@@ -794,7 +801,7 @@ impl Installation {
         if selection.fast_mode_status {
             ensure!(
                 !legacy_fast_patch(&self.app.join(RENDERER))?,
-                "Fast Mode 页的 renderer 补丁还在。先在 Fast Mode 页还原，装好原生开关后再回去装 wrapper"
+                "Fast Mode 页的 renderer 补丁还在，请先还原后再安装原生开关"
             );
         }
         if let Some(record) = self.record()? {
@@ -803,6 +810,7 @@ impl Installation {
             } else if record.phase == "installed" && self.owned(&record)? {
                 if verify_pair(&self.app, Scope::App)? == selection
                     && !Resources::open(&self.app)?.catalogs_need_upgrade()?
+                    && !fast_upgrade_needed(&self.app, selection)?
                 {
                     self.verify_backup(&record)?;
                     return Ok("这些功能已经装好了".into());
@@ -850,7 +858,7 @@ impl Installation {
         verify_original(&baseline, Scope::Transaction)?;
         self.stage_patch(&stage, selection)?;
         ensure!(
-            verify_pair(&stage, Scope::Transaction)? == selection,
+            verify_pair(&stage, Scope::Transaction)? == selection && !fast_upgrade_needed(&stage, selection)?,
             "补丁副本校验失败"
         );
         for entry in entries.iter_mut() {
@@ -873,6 +881,33 @@ impl Installation {
             "{} 已安装，去 Desktop 设置里打开",
             super::updates::names(selection).join("、")
         ))
+    }
+
+    fn selection_at(&self) -> Result<Selection> {
+        verify_pair(&self.app, Scope::App)
+    }
+
+    fn packed_fast_change(&self, enabled: bool) -> Result<Option<Selection>> {
+        ensure!(Resources::open(&self.app)?.packed(), "界面资源不是 ASAR 布局");
+        let status = self.status()?;
+        ensure!(
+            matches!(status.state.as_str(), "available" | "installed" | "upgradeAvailable"),
+            "不能更改 Fast 原生开关：{}", status.message
+        );
+        let current = self.selection_at()?;
+        ensure!(current.is_empty() == (status.state == "available"), "原生功能状态已变化，请重新扫描");
+        let upgrade = enabled && status.state == "upgradeAvailable" && fast_upgrade_needed(&self.app, current)?;
+        Ok((current.fast_mode_status != enabled || upgrade)
+            .then_some(Selection { fast_mode_status: enabled, ..current }))
+    }
+
+    fn apply_packed_fast(&self, enabled: bool) -> Result<String> {
+        let _lock = self.lock()?;
+        // 提权期间其他页面可能已更换组合，持锁后重新读取其余选择。
+        match self.packed_fast_change(enabled)? {
+            Some(selection) => self.apply_locked(selection),
+            None => Ok(fast_unchanged(enabled).into()),
+        }
     }
 
     fn restore(&self) -> Result<String> {
@@ -922,7 +957,7 @@ pub fn status() -> Result<Status> {
 
 pub(super) fn selection_at() -> Result<Selection> {
     match Installation::standard()? {
-        Some(i) => verify_pair(&i.app, Scope::App),
+        Some(i) => i.selection_at(),
         None => Ok(Selection::default()),
     }
 }
@@ -998,6 +1033,8 @@ pub fn elevated_entry() -> Option<i32> {
                 let install = Installation::standard()?.context("未找到 Claude Desktop")?;
                 match args[1].as_str() {
                     "restore" => install.restore(),
+                    "fast-on" => install.apply_packed_fast(true),
+                    "fast-off" => install.apply_packed_fast(false),
                     mode => {
                         let bits: u8 = mode
                             .strip_prefix("apply-")
@@ -1034,9 +1071,26 @@ pub fn status_copy(app: &Path, store: &Path) -> Result<Status> {
     Installation::copy(app, store)?.status()
 }
 
-pub(crate) fn packed_fast_state(app: &Path) -> Result<bool> {
+fn fast_upgrade_needed(app: &Path, selection: Selection) -> Result<bool> {
+    Ok(selection.fast_mode_status && asar::fast_upgrade_needed(&app.join(FILES[1]), PLATFORM)?)
+}
+
+pub(crate) fn packed_fast_state(app: &Path) -> Result<Option<bool>> {
     ensure!(Resources::open(app)?.packed(), "界面资源不是 ASAR 布局");
-    Ok(verify_pair(app, Scope::App)?.fast_mode_status)
+    let selection = verify_pair(app, Scope::App)?;
+    Ok(selection.fast_mode_status.then_some(!fast_upgrade_needed(app, selection)?))
+}
+
+fn fast_unchanged(enabled: bool) -> &'static str {
+    if enabled { "Fast 原生开关已是最新" } else { "Fast 原生开关未安装" }
+}
+
+pub(crate) fn set_packed_fast(enabled: bool) -> Result<String> {
+    let install = Installation::standard()?.context("未找到 Claude Desktop")?;
+    if install.packed_fast_change(enabled)?.is_none() {
+        return Ok(fast_unchanged(enabled).into());
+    }
+    elevate(if enabled { "fast-on" } else { "fast-off" })
 }
 pub fn install_copy(app: &Path, store: &Path, _identity: &str) -> Result<String> {
     let install = Installation::copy(app, store)?;
@@ -1314,10 +1368,25 @@ mod tests {
             let status = installation.status().unwrap();
             assert_eq!(status.state, "installed");
             assert!(status.can_install, "已装状态必须允许换组合");
+            if packed && selection == full {
+                assert_eq!(packed_fast_state(&app).unwrap(), Some(true));
+                assert_eq!(installation.packed_fast_change(true).unwrap(), None);
+                assert_eq!(
+                    installation.packed_fast_change(false).unwrap(),
+                    Some(Selection { fast_mode_status: false, ..full })
+                );
+                let foreign = Installation::copy(&app, &store.path().join("foreign")).unwrap();
+                assert!(foreign.packed_fast_change(true).is_err());
+                assert!(foreign.packed_fast_change(false).is_err());
+            }
         }
 
         installation.restore().unwrap();
         assert!(verify_pair(&app, Scope::App).unwrap().is_empty());
+        if packed {
+            assert_eq!(packed_fast_state(&app).unwrap(), None);
+            assert_eq!(installation.packed_fast_change(false).unwrap(), None);
+        }
         assert!(!Resources::open(&app).unwrap().catalogs_present().unwrap());
         let after: Vec<_> = files.iter().map(|f| digest(&app.join(f)).unwrap()).collect();
         assert_eq!(before, after, "还原后文件未回到原始内容");

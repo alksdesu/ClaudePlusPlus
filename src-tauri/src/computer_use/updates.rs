@@ -238,7 +238,12 @@ pub fn manual_change<T>(
 ) -> anyhow::Result<T> {
     #[cfg(target_os = "macos")]
     return super::macos::updates::manual_change(restore, operation);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let _ = restore;
+        crate::fastmode::native_change(operation)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = restore;
         operation()

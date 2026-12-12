@@ -42,6 +42,8 @@ export interface UnifyPlan {
   toMerge: PoolCombo[];
   alreadyUnified: PoolCombo[];
   foreignJunctions: PoolCombo[];
+  privateDirs: boolean;
+  repairable: PoolCombo[];
 }
 
 export interface DesktopSession {
@@ -101,6 +103,7 @@ export interface FastModeSettings {
 
 export interface FastModeStatus {
   supported: boolean;
+  nativeFast: boolean;
   desktopVersion: string | null;
   msixPath: string | null;
   cliVersion: string | null;

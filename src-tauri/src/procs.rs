@@ -80,17 +80,24 @@ fn collect_lines(mut cmd: Command) -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn is_desktop_command_line(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    if lower.contains("\\npm\\") || lower.contains("node_modules") {
-        return false;
-    }
-    let exe = if let Some(quoted) = lower.strip_prefix('"') {
+fn command_exe(line: &str) -> &str {
+    if let Some(quoted) = line.strip_prefix('"') {
         quoted.split('"').next().unwrap_or("")
     } else {
-        lower.split_whitespace().next().unwrap_or("")
-    };
-    let bundled = exe.contains("\\claude-data\\claude_")
+        line.split_whitespace().next().unwrap_or("")
+    }
+}
+
+#[cfg(windows)]
+fn is_desktop_command_line(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    let exe = command_exe(&lower);
+    if exe.contains("\\npm\\") || exe.contains("node_modules") {
+        return false;
+    }
+    let bundled = (exe.contains("\\claude-data\\claude_")
+        || exe.contains("\\claude-3p\\claude-code\\")
+        || exe.contains("\\claude\\claude-code\\"))
         && exe.contains("\\claude-code\\")
         && (exe.ends_with("\\claude.exe") || exe.ends_with("\\claude-real.exe"));
     lower.contains("windowsapps\\claude") || lower.contains("--user-data-dir") || bundled
@@ -131,14 +138,17 @@ fn is_desktop_exe_excluding(exe: &str, self_exe: Option<&str>) -> bool {
 }
 
 /// True when a Desktop instance bound to `user_data` is alive. The default
-/// (official) userData never appears as --user-data-dir, so any Desktop
-/// process without that flag counts against the official root.
+/// bundled CLI identifies its profile by executable path even after the
+/// Electron parent exits. Other unqualified processes use the default root.
 #[cfg(windows)]
 pub fn desktop_running_for(user_data: &Path, command_lines: &[String]) -> bool {
     let needle = user_data.to_string_lossy().to_lowercase();
     let is_default_root = !needle.ends_with("claude-3p");
     command_lines.iter().any(|line| {
         let lower = line.to_lowercase();
+        if let Some((root, _)) = command_exe(&lower).rsplit_once("\\claude-code\\") {
+            return root == needle;
+        }
         match lower.find("--user-data-dir") {
             Some(_) => lower.contains(&needle),
             None => is_default_root,
@@ -227,9 +237,20 @@ mod tests {
         for exe in ["claude.exe", "claude-real.exe"] {
             let line = format!(r#""{}\claude-code\2.1.335\b4d854cb6e07\{}" --print"#, root.display(), exe);
             assert!(is_desktop_command_line(&line));
-            assert!(desktop_running_for(&root, &[line]));
+            assert!(desktop_running_for(&root, std::slice::from_ref(&line)));
+            assert!(!desktop_running_for(&root.with_file_name("Claude"), &[line]));
         }
         assert!(!is_desktop_command_line(r#""C:\tools\claude.exe" "C:\Users\x\AppData\Local\Claude-Data\claude_pzs8sxrjxfjjc\claude-code\2.1.335\claude.exe""#));
+    }
+
+    #[test]
+    fn third_party_bundled_cli_keeps_its_profile_busy_after_desktop_exits() {
+        let root = PathBuf::from(r"C:\Users\Name With Spaces\AppData\Local\Claude-3p");
+        for exe in ["claude.exe", "claude-real.exe"] {
+            let line = format!(r#""{}\claude-code\2.1.345\build\{}" --cwd C:\src\node_modules"#, root.display(), exe);
+            assert!(is_desktop_command_line(&line));
+            assert!(desktop_running_for(&root, &[line]));
+        }
     }
 
     #[test]

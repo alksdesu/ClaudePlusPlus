@@ -53,7 +53,7 @@ pub use macos::{apply_copy, install, install_copy, restore, restore_copy, status
 #[cfg(windows)]
 pub use rules::installed_fast_state;
 #[cfg(windows)]
-pub(crate) use windows::packed_fast_state;
+pub(crate) use windows::{packed_fast_state, set_packed_fast};
 #[cfg(windows)]
 pub use windows::{
     apply_copy, elevated_entry, install, install_copy, restore, restore_copy, status, status_copy,

@@ -69,6 +69,9 @@ macro_rules! rule {
     };
 }
 
+mod fast_gateway;
+pub(super) use fast_gateway::{gateway_installed, patch_gateway};
+
 /// 恰好命中一次才可信：零处说明结构已漂移，多处说明骨架太松会误伤。
 /// regex crate 没有反向引用，同一变量的多处出现各自命名，由 aliases 要求同名
 fn only<'t>(
@@ -125,6 +128,19 @@ rule!(
     )
 );
 
+// Desktop 19 selects the browser defaults, then conditionally adds simulator
+// defaults. Keep both return paths intact when composing the result.
+rule!(
+    config_branched,
+    concat!(
+        r"function (?P<name>[\w$]+)\((?P<arg>[\w$]+)\)\{(?P<wrapped>return\{\.\.\.\(\(\(\)=>\{)?",
+        r"(?P<body>if\((?P<a2>[\w$]+)\.selfHostedSessions\)return (?P<a3>[\w$]+)\.builtinBrowserEnabled\?[\w$]+:[\w$]+;",
+        r"let (?P<base>[\w$]+)=(?P<a4>[\w$]+)\.builtinBrowserEnabled\?[\w$]+:[\w$]+;",
+        r"return (?P<ios>[\w$]+)\.iosSimulatorEnabled\?\{\.\.\.(?P<spread>[\w$]+),\.\.\.[\w$]+\.iosSimulator\}:(?P<fallback>[\w$]+))",
+        r"(?:\}\)\(\)\),(?P<fields>\d+:[\w$]+\([^()]*\)(?:,\d+:[\w$]+\([^()]*\))*)\})?\}",
+    )
+);
+
 rule!(
     force_helper,
     concat!(
@@ -136,6 +152,11 @@ rule!(
 rule!(field_entry, r"(?P<id>\d+):(?P<helper>[\w$]+)\((?P<value>[^()]*)\)");
 
 const CONFIG_ALIASES: &[&[&str]] = &[&["arg", "a2", "a3", "a4"]];
+const LOCAL_ALIASES: &[&[&str]] = &[CONFIG_ALIASES[0], &["local", "local2"]];
+const BRANCH_ALIASES: &[&[&str]] = &[
+    &["arg", "a2", "a3", "a4", "ios"],
+    &["base", "spread", "fallback"],
+];
 
 struct Config<'t> {
     name: String,
@@ -157,16 +178,12 @@ fn helper_name(text: &str) -> Result<String> {
 
 fn config<'t>(text: &'t str) -> Result<Config<'t>> {
     let mut found: Vec<Config> = Vec::new();
-    for (re, local) in [
-        (config_pristine(), false),
-        (config_local(), true),
-        (config_spread(), false),
+    for (re, aliases) in [
+        (config_pristine(), CONFIG_ALIASES),
+        (config_local(), LOCAL_ALIASES),
+        (config_spread(), CONFIG_ALIASES),
+        (config_branched(), BRANCH_ALIASES),
     ] {
-        let aliases: Vec<&[&str]> = if local {
-            CONFIG_ALIASES.iter().copied().chain([&["local", "local2"][..]]).collect()
-        } else {
-            CONFIG_ALIASES.to_vec()
-        };
         for caps in re.captures_iter(text).filter(|caps| {
             aliases.iter().all(|group| {
                 group.windows(2).all(|pair| {
@@ -175,10 +192,17 @@ fn config<'t>(text: &'t str) -> Result<Config<'t>> {
             })
         }) {
             let whole = caps.get(0).context("配置函数范围缺失")?;
+            let expr = if let Some(body) = caps.name("body") {
+                ensure!(caps["arg"] != caps["base"], "配置函数参数与局部变量重名");
+                ensure!(caps.name("wrapped").is_some() == caps.name("fields").is_some(), "配置函数不完整");
+                format!("(()=>{{{}}})()", body.as_str())
+            } else {
+                caps["expr"].to_string()
+            };
             found.push(Config {
                 name: caps["name"].to_string(),
                 arg: caps["arg"].to_string(),
-                expr: caps["expr"].to_string(),
+                expr,
                 fields: caps.name("fields").map(|m| (m.start(), m.end(), m.as_str())),
                 span: (whole.start(), whole.end()),
             });
@@ -268,7 +292,7 @@ fn patch_config(text: &str, platform: Platform, mask: u8) -> Result<String> {
         return Ok(text.to_owned());
     }
     let joined = fields.join(",");
-    let replacement = if platform == Platform::Macos {
+    let replacement = if platform == Platform::Macos && !config.expr.starts_with("(()=>") {
         let local = free_name(&config.expr, &config.arg)?;
         format!(
             "function {}({}){{let {local}={};return{{...{local},{joined}}}}}",
@@ -411,9 +435,9 @@ pub fn patch_prewarm_claim(text: &str) -> Result<String> {
 rule!(
     background_start,
     concat!(
-        r"async function (?P<name>[\w$]+)\(\)\{",
+        r"async function (?P<name>[\w$]+)\((?:\{onHost:(?P<host>[\w$]+)=!1\}=\{\})?\)\{",
         r#"(?P<gate>if\([\w$]+(?:\.[\w$]+)?\(\)\.type!=="1p"\)return\{refused:"third_party"\};)?"#,
-        r#"(?:if\(await [\w$]+\.[\w$]+\(\)\)return\{refused:"code_mode"\};)?"#,
+        r#"(?:if\((?:!(?P<host_check>[\w$]+)&&)?await [\w$]+\.[\w$]+\(\)\)return\{refused:"code_mode"\};)?"#,
         r"let (?P<policy>[\w$]+);try\{(?P<p2>[\w$]+)=await (?P<module>[\w$]+)\.[\w$]+\(\)\}",
         r#"catch\{return\{refused:"org_launcher"\}\}return (?P<m2>[\w$]+)\.[\w$]+\((?P<p3>[\w$]+)\)\?"#,
         r#"\{refused:"org_launcher"\}:\{refused:void 0,orgLauncher:(?P<p4>[\w$]+)\}\}"#,
@@ -426,7 +450,9 @@ fn exported_function(text: &str, export: &str, function: &str) -> Result<bool> {
 }
 
 fn background_parts(text: &str) -> Result<Captures<'_>> {
-    let caps = only(background_start(), text, &[&["policy", "p2", "p3", "p4"], &["module", "m2"]], "预热共享检查")?;
+    let caps = only(background_start(), text, &[
+        &["policy", "p2", "p3", "p4"], &["module", "m2"], &["host", "host_check"],
+    ], "预热共享检查")?;
     let function = &caps["name"];
     if !exported_function(text, "backgroundStartSupport", function)? {
         let namespace = Regex::new(&format!(
@@ -683,6 +709,106 @@ pub fn fast_main_upgrade_needed(text: &str) -> Result<bool> {
         && fast_parts(text)?.emit.name("fallback").is_none())
 }
 
+rule!(
+    fast_environment,
+    concat!(
+        r"function [\w$]+\((?P<config>[\w$]+),(?P<route>[\w$]+),(?P<options>[\w$]+)\)\{",
+        r"let\{thirdParty:(?P<third>[\w$]+)\}=(?P<route2>[\w$]+),[^;]{0,450};return\{[^;]{0,600}?",
+        r#"\.\.\.(?P<third2>[\w$]+)&&\{DISABLE_GROWTHBOOK:"1",\.\.\.(?P<route3>[\w$]+)\.managesProviderRouting&&\{CLAUDE_CODE_MODEL_CATALOG:"0"\},"#,
+        r#"[^;]{0,400}?CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS:[\w$]+==="legacy"\?"":"1"\},"#,
+        r#"(?P<setting>(?:\.\.\.\([^;{}]{1,150}\)&&\{)?CLAUDE_CODE_DISABLE_FAST_MODE:"1"\}?),"#,
+        r#"\.\.\.(?P<config2>[\w$]+)\.telemetry\.disableEssential&&\{DISABLE_ERROR_REPORTING:"1"\},"#,
+        r"\.\.\.(?P<options2>[\w$]+)\.diagnosticsFile[^;]{0,155}?\[(?P<options3>[\w$]+)\.surface\]",
+    )
+);
+
+const FAST_DISABLED: &str = r#"CLAUDE_CODE_DISABLE_FAST_MODE:"1""#;
+
+fn fast_environment_setting(text: &str) -> Result<(regex::Match<'_>, String)> {
+    ensure!(text.matches(FAST_DISABLED).count() == 1, "Fast 默认环境变量不唯一或缺失");
+    let caps = only(fast_environment(), text, &[
+        &["config", "config2"], &["route", "route2", "route3"],
+        &["options", "options2", "options3"], &["third", "third2"],
+    ], "第三方 Code 默认环境")?;
+    let setting = caps.name("setting").context("Fast 默认环境变量缺失")?;
+    let expected = format!(
+        r#"...({}.surface!=="code"||!{}.managesProviderRouting)&&{{{FAST_DISABLED}}}"#,
+        &caps["options"], &caps["route"]
+    );
+    ensure!(setting.as_str() == FAST_DISABLED || setting.as_str() == expected, "Fast 默认环境变量条件不一致");
+    Ok((setting, expected))
+}
+
+pub fn fast_environment_installed(text: &str) -> Result<bool> {
+    let (setting, _) = fast_environment_setting(text)?;
+    Ok(setting.as_str() != FAST_DISABLED)
+}
+
+fn patch_fast_environment(text: &str) -> Result<String> {
+    let (setting, expected) = fast_environment_setting(text)?;
+    ensure!(setting.as_str() == FAST_DISABLED, "Fast 默认环境已安装");
+    Ok(splice(text, &mut vec![(setting.start(), setting.end(), expected)]))
+}
+
+rule!(
+    fast_session_env,
+    concat!(
+        r"this\.deps\.buildSessionEnv\([\w$]+,(?P<base>[\w$]+)(?P<added>&&[^;]{1,800}?:(?P<local>[\w$]+))?,!0,",
+        r"\{unattended:[^;{}]{1,170},forHostProcess:(?P<remote>[\w$]+)\?!0:void 0,hostSignsIn:",
+    )
+);
+
+rule!(
+    fast_fork_env,
+    concat!(
+        r"this\.buildSessionEnv\([\w$]+,(?P<base>[\w$]+)(?P<added>&&[^;]{1,800}?:(?P<local>[\w$]+))?,!1,",
+        r"\{unattended:[^;{}]{1,170},hostSignsIn:[\w$]+\},void 0,void 0,!1,[\w$]+\.secrets,",
+        r"[^;{}]{1,140}\(\{backend:\{remoteTarget:(?P<remote>[\w$]+)\},launcherMarked:",
+    )
+);
+
+// 远程和本机会话共享缓存，SSH 和 WSL 用各自的副本保留原来的默认值。
+fn remote_fast_config(base: &str, remote: &str) -> String {
+    format!(
+        concat!(
+            r#"{remote}&&{base}.sessionEnv.CLAUDE_CODE_ENTRYPOINT==="claude-desktop-3p"&&"#,
+            r#"{base}.sessionEnv.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST==="1"&&"#,
+            r#"{base}.sessionEnv.CLAUDE_CODE_DISABLE_FAST_MODE===void 0?"#,
+            "{{...{base},sessionEnv:{{...{base}.sessionEnv,{setting}}},",
+            r#"composedEnvKeys:new Set([...{base}.composedEnvKeys,"CLAUDE_CODE_DISABLE_FAST_MODE"]),"#,
+            r#"hostAuthoredEnvKeys:new Set([...{base}.hostAuthoredEnvKeys,"CLAUDE_CODE_DISABLE_FAST_MODE"])}}:{base}"#,
+        ),
+        remote = remote, base = base, setting = FAST_DISABLED
+    )
+}
+
+fn remote_fast_edits(text: &str) -> Result<Vec<(usize, usize, String)>> {
+    let mut edits = Vec::new();
+    for (re, label) in [(fast_session_env(), "Code 会话环境"), (fast_fork_env(), "Code 分支环境")] {
+        let caps = only(re, text, &[], label)?;
+        let arg = caps.name("base").context("Code 会话参数缺失")?;
+        let remote = &caps["remote"];
+        if let Some(added) = caps.name("added") {
+            let base = &caps["local"];
+            ensure!(&text[arg.start()..added.end()] == remote_fast_config(base, remote), "远程默认环境引用不一致");
+        } else {
+            edits.push((arg.start(), arg.end(), remote_fast_config(arg.as_str(), remote)));
+        }
+    }
+    ensure!(edits.is_empty() || edits.len() == 2, "远程默认环境只更新了一部分");
+    Ok(edits)
+}
+
+pub fn remote_fast_installed(text: &str) -> Result<bool> {
+    Ok(remote_fast_edits(text)?.is_empty())
+}
+
+pub fn patch_remote_fast(text: &str) -> Result<String> {
+    let mut edits = remote_fast_edits(text)?;
+    ensure!(!edits.is_empty(), "远程默认环境已安装");
+    Ok(splice(text, &mut edits))
+}
+
 pub fn patch_fast_main(text: &str) -> Result<String> {
     ensure!(
         fast_main_installed(text)?.context("当前主进程没有 Fast 能力映射")? == false,
@@ -745,11 +871,68 @@ rule!(
     r"(?P<agent>[\w$]+)=(?P<local>[\w$]+)\?[\w$]+\?\.fastModeByAgent:void 0"
 );
 
+// Desktop 19 moved the metadata reads into a hook. Its internal identifiers
+// and the caller's bindings are in different scopes, including isLocalSession.
+rule!(
+    fast_hook,
+    concat!(
+        r"function (?P<name>[\w$]+)\((?P<arg>[\w$]+)\)\{var [\w$]+=[\w$]+\(\d+\),",
+        r"\{sessionRef:[\w$]+,sessionMeta:[\w$]+,openingKey:[\w$]+,draftPersistKey:[\w$]+,",
+        r"selectedFolder:[\w$]+,remoteFastMode:[\w$]+,isLocalSession:(?P<local>[\w$]+),",
+        r"localSessionId:[\w$]+,reportedOn:[\w$]+\}=(?P<input>[\w$]+),",
+    )
+);
+
+rule!(
+    fast_bindings,
+    concat!(
+        r"\{pickedFastMode:(?P<pick>[\w$]+),setPickedFastMode:[\w$]+,heldOff:[\w$]+,setHeldOff:[\w$]+,",
+        r"clearEpoch:[\w$]+,creditsOffByMeta:(?P<cred>[\w$]+),remoteReportId:[\w$]+,seenRemoteReport:[\w$]+,",
+        r"setSeenRemoteReport:[\w$]+,liveRemoteId:[\w$]+,agentPick:(?P<agent>[\w$]+)\}",
+    )
+);
+
+rule!(
+    fast_call,
+    concat!(
+        r"^=(?P<name>[\w$]+)\([\w$]+\([\w$,]+\)\|\|\([\w$]+\[\d+\]=\{sessionRef:[\w$]+,",
+        r"sessionMeta:[\w$]+,openingKey:[\w$]+,draftPersistKey:[\w$]+,selectedFolder:[\w$]+,",
+        r"remoteFastMode:(?P<remote>[\w$]+),isLocalSession:(?P<local>[\w$]+),",
+        r"localSessionId:[\w$]+,reportedOn:[\w$]+\}\)\),",
+    )
+);
+
+fn hook_local(text: &str, state: &Captures, credits: &Captures, agent: &Captures) -> Result<String> {
+    let hook = only(fast_hook(), text, &[&["arg", "input"]], "Fast 元数据函数")?;
+    let start = hook.get(0).unwrap().end();
+    let end = text[start..].find("}function ").context("Fast 元数据函数未结束")? + start;
+    let inner = only(fast_bindings(), &text[start..end], &[], "Fast 元数据返回值")?;
+    let at = state.get(0).unwrap().start();
+    let scope = text[..at].rfind("function ").context("Fast 状态所在函数缺失")?;
+    let caller = &text[scope..at];
+    let outer = only(fast_bindings(), caller, &[], "Fast 元数据解构")?;
+    let call = only(fast_call(), &caller[outer.get(0).unwrap().end()..], &[], "Fast 元数据调用")?;
+    ensure!(
+        (start..end).contains(&credits.get(0).unwrap().start())
+            && (start..end).contains(&agent.get(0).unwrap().start())
+            && hook["local"] == credits["local"] && hook["local"] == agent["local"]
+            && inner["cred"] == credits["cred"] && inner["agent"] == agent["agent"]
+            && call["name"] == hook["name"] && call["remote"] == state["remote"]
+            && ["pick", "cred", "agent"].iter().all(|key| outer[*key] == state[*key]),
+        "Fast 元数据引用不一致"
+    );
+    Ok(call["local"].to_string())
+}
+
 /// 本地会话标志取自同一函数里的 credits / agent 声明，避免把远端分支也改掉
 fn fast_state_parts<'t>(text: &'t str) -> Result<(Captures<'t>, String)> {
     let state = only(fast_state(), text, &[&["st", "st2"]], "Fast 状态表达式")?;
     let credits = only(fast_credits(), text, &[], "Fast 额度判定")?;
     let agent = only(fast_agent(), text, &[], "Fast 代理判定")?;
+    if text.contains("creditsOffByMeta:") {
+        let local = hook_local(text, &state, &credits, &agent)?;
+        return Ok((state, local));
+    }
     ensure!(
         credits["cred"] == state["cred"]
             && agent["agent"] == state["agent"]
@@ -1079,6 +1262,9 @@ pub fn main_mask(text: &str, platform: Platform) -> Result<u8> {
     if fast_main_installed(text)? == Some(true) {
         mask |= FAST_STATUS;
     }
+    if platform == Platform::Windows && text.contains(FAST_DISABLED) {
+        ensure!(!fast_environment_installed(text)? || mask & FAST_STATUS != 0, "Fast 默认环境缺少原生开关");
+    }
     Ok(mask)
 }
 
@@ -1087,9 +1273,53 @@ pub fn patch_main(text: &str, platform: Platform, mask: u8) -> Result<String> {
     let mut out = patch_config(text, platform, mask)?;
     if mask & FAST_STATUS != 0 {
         out = patch_fast_main(&out)?;
+        if platform == Platform::Windows {
+            out = patch_fast_environment(&out)?;
+            ensure!(fast_environment_installed(&out)?, "Fast 默认环境补丁回读不一致");
+        }
     }
     ensure!(main_mask(&out, platform)? == mask, "主进程补丁回读不一致");
     Ok(out)
+}
+
+#[cfg(test)]
+pub(super) mod fast_fixture {
+    pub const ENVIRONMENT: &str = concat!(
+        "function defaults(config,route,args){let{thirdParty:third}=route,beta=config.beta;return{",
+        r#"...third&&{DISABLE_GROWTHBOOK:"1",...route.managesProviderRouting&&{CLAUDE_CODE_MODEL_CATALOG:"0"},"#,
+        r#"...beta!=="unpinned"&&{CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS:beta==="legacy"?"":"1"},"#,
+        r#"CLAUDE_CODE_DISABLE_FAST_MODE:"1",...config.telemetry.disableEssential&&{DISABLE_ERROR_REPORTING:"1"},"#,
+        r#"...args.diagnosticsFile&&{FILE:args.diagnosticsFile},CLAUDE_CODE_ENABLE_AUTO_MODE:auto(config)[args.surface]?"1":""}}}"#,
+    );
+    pub const SESSIONS: &str = concat!(
+        "function start(a,base,target){return this.deps.buildSessionEnv(a,base,!0,",
+        "{unattended:!1,forHostProcess:target?!0:void 0,hostSignsIn:!1})}",
+        "function fork(a,opts,host){return this.buildSessionEnv(a,opts,!1,",
+        "{unattended:!1,hostSignsIn:a},void 0,void 0,!1,a.secrets,!1,!1,!0,",
+        "!guard({backend:{remoteTarget:host},launcherMarked:!1}))}",
+    );
+    pub const GATEWAY: &str = concat!(
+        r#"function readPrefs(){let p=t.prefs("epitaxyPrefs");return{...p,enabledMcpTools:[]}}"#,
+        "async function checkPolicy(){return [...await layers.settingsLayers(r?void 0:c),...b].some((e=>e.settings?.fastModePerSessionOptIn===!1))}",
+        "function resolve(env,keys){if(t.host().getProvider()?.takesStreamedToolInput&&(env.CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING=!0)){}",
+        "return env.CLAUDE_CODE_HOST_SESSION_ID=id,delete env[U.E],{env:env,secrets:w,epochAtStart:D,identityAtIssue:O,",
+        "startedFor:k,orgSignIn:A,hostAuthoredEnvKeys:keys,credentialEnvKeys:N,laidByCredential:Object.keys(E)}}",
+        "async function launch(opts,sess,local,policy,remote,launcher,restricted){let flags={...sess.sessionSettings},",
+        r#"filtered=U.filter(flags,launcher?"host_launcher":restricted?"restricted_program":void 0),"#,
+        r#"choice=opts.fastMode??sess?.fastModePressed,sdk={cwd:path,model:!skip&&opts.model||m.send||"default","#,
+        "managedSettings:policy.settings,settings:{...filtered,...choice!==void 0&&{fastMode:choice},",
+        r#"...t.options({cliRunsOnThisHost:remote===void 0,spawnEnv:local,surface:"code"})}};return sdk.settings.fastMode}"#
+    );
+    pub const MODELS: &str = concat!(
+        r#"let{model:i,catalog:a,hybrid:o,server:s,primaryId:l,label:u}=n;"#,
+        r#"g={id:i.id,name:f,description:h,thinking:aE(t,i.id,e),...l!==void 0&&{section:"overflow",...T(i.id)};"#,
+        r#"for(let t of["badge","tooltip","notice","thinking"])V(e[t])&&(n[t]=e[t]);"#,
+        r#"function cap(e){let t=e=>e?"available":"blocked_by_org_admin",n=e.codeSurface?.enabled!==!1;"#,
+        r#"return{chat:t(x(e)),claude_code_fast_mode:"blocked_by_platform",cowork:t(y(e))};}"#,
+        r#"function proj(e){let t=DT(e);if(!t)return;let n={};typeof t.name=="string"&&(n.name=t.name);"#,
+        r#"let o=Son(t.thinking);return o&&(n.thinking=o),Object.keys(n).length>0?n:void 0}"#,
+        r#"var X={get allowsLocalSpawn(){return Xw().allowsLocalSpawn}};"#,
+    );
 }
 
 #[cfg(test)]
@@ -1109,6 +1339,33 @@ mod tests {
 
     fn source() -> String {
         format!("var A=1,B=2,C=3,D=4;{GATES}{HELPER}{CONFIG}")
+    }
+
+    #[test]
+    fn desktop_19_config_preserves_both_returns_and_rejects_mixed_names() {
+        let body = concat!(
+            "if(q.selfHostedSessions)return q.builtinBrowserEnabled?A:B;",
+            "let b=q.builtinBrowserEnabled?C:D;",
+            "return q.iosSimulatorEnabled?{...b,...options.iosSimulator}:b"
+        );
+        let fixture = format!("{HELPER}{GATES}function pick(q){{{body}}}");
+        for platform in [Platform::Windows, Platform::Macos] {
+            for mask in 0..=7 {
+                let patched = patch_config(&fixture, platform, mask).unwrap();
+                assert_eq!(config_mask(&patched, platform).unwrap(), mask);
+                assert_eq!(patched.matches(body).count(), 1);
+                assert_eq!(fixture == patched, mask == 0);
+            }
+        }
+        for (from, to) in [
+            ("q.iosSimulatorEnabled", "x.iosSimulatorEnabled"),
+            ("...b,", "...c,"),
+            ("}:b", "}:c"),
+            ("options.iosSimulator", "options.unrecognized"),
+        ] {
+            assert!(config_mask(&fixture.replace(from, to), Platform::Windows).is_err());
+        }
+        assert!(config_mask(&format!("{fixture}{CONFIG}"), Platform::Windows).is_err());
     }
 
     #[test]
@@ -1137,6 +1394,15 @@ mod tests {
         assert!(prewarm_installed(&patched).unwrap());
         assert_eq!(patched, shared.replace("if(t.Han().type!==\"1p\")return{refused:\"third_party\"};", ""));
         validate_prewarm_export(shared, "t").unwrap();
+        let desktop_19 = shared
+            .replace("function a()", "function a({onHost:h=!1}={})")
+            .replace("if(await r.n())", "if(!h&&await r.n())");
+        validate_prewarm_export(&desktop_19, "t").unwrap();
+        let updated = patch_prewarm(&desktop_19).unwrap();
+        assert!(prewarm_installed(&updated).unwrap());
+        assert!(updated.contains("if(!h&&await r.n())return{refused:\"code_mode\"}"));
+        assert!(prewarm_installed(&desktop_19.replace("!h&&", "!b&&")).is_err());
+        assert!(prewarm_installed(&desktop_19.replace("!h&&", "")).is_err());
         assert!(validate_prewarm_export(&shared.replace("exports.t=a", "exports.t=b"), "t").is_err());
         assert!(prewarm_installed(&shared.replace("backgroundStartSupport:()=>a", "backgroundStartSupport:()=>abc")).is_err());
         assert!(prewarm_helper(&sessions.replace("e.refused?", "other.refused?")).is_err());
@@ -1267,17 +1533,7 @@ mod tests {
     }
 
     fn fast_source() -> String {
-        concat!(
-            r#"let{model:i,catalog:a,hybrid:o,server:s,primaryId:l,label:u}=n;"#,
-            r#"g={id:i.id,name:f,description:h,thinking:aE(t,i.id,e),...l!==void 0&&{section:"overflow",...T(i.id)};"#,
-            r#"for(let t of["badge","tooltip","notice","thinking"])V(e[t])&&(n[t]=e[t]);"#,
-            r#"function cap(e){let t=e=>e?"available":"blocked_by_org_admin",n=e.codeSurface?.enabled!==!1;"#,
-            r#"return{chat:t(x(e)),claude_code_fast_mode:"blocked_by_platform",cowork:t(y(e))};}"#,
-            r#"function proj(e){let t=DT(e);if(!t)return;let n={};typeof t.name=="string"&&(n.name=t.name);"#,
-            r#"let o=Son(t.thinking);return o&&(n.thinking=o),Object.keys(n).length>0?n:void 0}"#,
-            r#"var X={get allowsLocalSpawn(){return Xw().allowsLocalSpawn}};"#,
-        )
-        .to_string()
+        fast_fixture::MODELS.to_string()
     }
 
     #[test]
@@ -1453,6 +1709,69 @@ mod tests {
     }
 
     #[test]
+    fn windows_fast_keeps_user_values_remote_defaults_and_other_surfaces() {
+        use fast_fixture::{ENVIRONMENT, SESSIONS};
+        let env = patch_fast_environment(ENVIRONMENT).unwrap();
+        let sessions = patch_remote_fast(SESSIONS).unwrap();
+        assert!(fast_environment_installed(&env).unwrap());
+        assert!(remote_fast_installed(&sessions).unwrap());
+        let script = format!(r#"
+            const assert=require('node:assert/strict'),auto=()=>({{}}),guard=()=>false;
+            {env}
+            {sessions}
+            const route={{thirdParty:true,managesProviderRouting:true}},key='CLAUDE_CODE_DISABLE_FAST_MODE';
+            const flags=(surface,provider=route)=>defaults({{telemetry:{{}}}},provider,{{surface}});
+            const local=flags('code');
+            assert.ok(!Object.hasOwn(local,key));
+            assert.equal(local.CLAUDE_CODE_MODEL_CATALOG,'0');
+            assert.equal(flags('cowork')[key],'1');
+            assert.equal(flags('code',{{...route,managesProviderRouting:false}})[key],'1');
+            assert.ok(!Object.hasOwn(flags('code',{{...route,thirdParty:false}}),key));
+            const buildSessionEnv=(_,config)=>config,app={{buildSessionEnv,deps:{{buildSessionEnv}}}};
+            const sessionEnv={{...local,CLAUDE_CODE_ENTRYPOINT:'claude-desktop-3p',CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST:'1'}};
+            const base={{sessionEnv,composedEnvKeys:new Set(),hostAuthoredEnvKeys:new Set()}};
+            for(const run of [start,fork]){{
+                assert.strictEqual(run.call(app,{{}},base),base);
+                for(const kind of ['ssh','wsl']){{
+                    const remote=run.call(app,{{}},base,{{kind}});
+                    assert.equal(remote.sessionEnv[key],'1');
+                    assert.ok(remote.composedEnvKeys.has(key)&&remote.hostAuthoredEnvKeys.has(key));
+                    assert.ok(!base.composedEnvKeys.has(key)&&!base.hostAuthoredEnvKeys.has(key));
+                    assert.ok(!Object.hasOwn(base.sessionEnv,key));
+                    const direct={{...base,sessionEnv:{{...sessionEnv,CLAUDE_CODE_ENTRYPOINT:'cli'}}}};
+                    assert.strictEqual(run.call(app,{{}},direct,{{kind}}),direct);
+                    for(const value of ['1','0']){{
+                        const saved={{...base,sessionEnv:{{[key]:value,...sessionEnv}}}};
+                        assert.equal(run.call(app,{{}},saved).sessionEnv[key],value);
+                        assert.strictEqual(run.call(app,{{}},saved,{{kind}}),saved);
+                    }}
+                }}
+            }}
+        "#);
+        let result = std::process::Command::new("node").args(["-e", &script]).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    }
+
+    #[test]
+    fn windows_fast_rejects_mixed_names_missing_or_duplicate_start_paths() {
+        use fast_fixture::{ENVIRONMENT, SESSIONS};
+        let env = patch_fast_environment(ENVIRONMENT).unwrap();
+        let sessions = patch_remote_fast(SESSIONS).unwrap();
+        assert!(patch_fast_environment(&env).is_err());
+        assert!(patch_remote_fast(&sessions).is_err());
+        assert!(fast_environment_installed(&env.replace("!route.manages", "!other.manages")).is_err());
+        assert!(patch_fast_environment(&ENVIRONMENT.replace("[args.surface]", "[other.surface]")).is_err());
+        assert!(patch_fast_environment(&format!("{ENVIRONMENT}{ENVIRONMENT}")).is_err());
+        assert!(remote_fast_installed(&sessions.replace("target?!0", "wrong?!0")).is_err());
+        assert!(remote_fast_installed(&sessions.replacen("opts.sessionEnv", "other.sessionEnv", 1)).is_err());
+        assert!(patch_remote_fast(&SESSIONS.replace("remoteTarget", "unknownTarget")).is_err());
+        assert!(patch_remote_fast(&format!("{SESSIONS}{SESSIONS}")).is_err());
+        let main = format!("{}{}{}", source(), fast_source(), ENVIRONMENT);
+        let mac = patch_main(&main, Platform::Macos, FAST_STATUS).unwrap();
+        assert!(mac.contains(ENVIRONMENT));
+    }
+
+    #[test]
     fn fast_start_forwards_choices_before_the_session_exists_without_replacing_other_settings() {
         let source = "spawnSessionQuery(e,n,r,i,a,o=[],s=[],c=[],l,u,d){using f=span();return i}";
         assert_eq!(fast_start_installed(source).unwrap(), Some(false));
@@ -1559,6 +1878,35 @@ mod tests {
         r#"let xe=w&&n?.fastModeOffByCredits===!0,Ze=w?n?.fastModeByAgent:void 0,"#,
         r#"nt=ge??(E?D==="on"||D==="cooldown":xe?!1:Ze??(u===null||!t&&K?!1:re??G)),rt=!W&&nt;"#,
     );
+
+    #[test]
+    fn desktop_19_fast_uses_the_callers_session_flag_and_checks_hook_bindings() {
+        let input = concat!(
+            "function metadata(opts){var cache=memo(9),{sessionRef:r,sessionMeta:m,openingKey:k,draftPersistKey:d,",
+            "selectedFolder:f,remoteFastMode:remote,isLocalSession:inner,localSessionId:id,reportedOn:on}=opts,",
+            "credit=inner&&m?.fastModeOffByCredits===!0,agent=inner?m?.fastModeByAgent:void 0;",
+            "return{pickedFastMode:pick,setPickedFastMode:d,heldOff:p,setHeldOff:y,clearEpoch:h,creditsOffByMeta:credit,",
+            "remoteReportId:b,seenRemoteReport:c,setSeenRemoteReport:w,liveRemoteId:a,agentPick:agent}}",
+            "function view(){var {pickedFastMode:q,setPickedFastMode:J,heldOff:Y,setHeldOff:X,clearEpoch:Z,",
+            "creditsOffByMeta:Q,remoteReportId:D,seenRemoteReport:H,setSeenRemoteReport:m,liveRemoteId:i,agentPick:A}",
+            "=metadata(check(cache,16,b,0)||(cache[25]={sessionRef:t,sessionMeta:n,openingKey:u,draftPersistKey:d,",
+            "selectedFolder:a,remoteFastMode:E,isLocalSession:outer,localSessionId:K,reportedOn:O})),",
+            r#"result=q??(E?state==="on"||state==="cooldown":Q?!1:A??(pref===null?fallback:pref))}"#
+        );
+        assert!(!fast_state_installed(input).unwrap());
+        let edited = patch_fast_state(input).unwrap();
+        assert!(edited.contains(r#"Q?!1:outer&&["on","off","cooldown"].includes(state)"#));
+        assert!(fast_state_installed(&edited).unwrap());
+        for (expected, wrong) in [
+            ("agentPick:A", "agentPick:other"),
+            ("creditsOffByMeta:credit", "creditsOffByMeta:other"),
+            ("remoteFastMode:E", "remoteFastMode:other"),
+            ("=metadata(", "=other("),
+            ("isLocalSession:inner", "isLocalSession:other"),
+        ] {
+            assert!(patch_fast_state(&input.replace(expected, wrong)).is_err());
+        }
+    }
 
     #[test]
     fn fast_state_only_overrides_local_sessions() {
@@ -1751,7 +2099,7 @@ mod tests {
 
     #[test]
     fn main_patch_combines_config_and_fast_mapping() {
-        let source = format!("{}{}", source(), fast_source());
+        let source = format!("{}{}{}", source(), fast_source(), fast_fixture::ENVIRONMENT);
         for mask in [
             0,
             COMPUTER_USE,

@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const ts = require('typescript');
 const output = fs.mkdtempSync(path.join(os.tmpdir(), 'claudeplusplus-ui-'));
-for (const name of ['text', 'desktop-update', 'native-features', 'shell']) {
+for (const name of ['text', 'desktop-update', 'fastmode', 'native-features', 'shell']) {
   const source = fs.readFileSync(path.join(__dirname, '../src/ui', name + '.ts'), 'utf8');
   fs.writeFileSync(path.join(output, name + '.js'), ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText);
 }
@@ -90,6 +90,41 @@ test('Fast status is independently selectable and remains platform-gated', () =>
   assert.equal(ui.renderFeatures(v).includes('data-native-feature="fastModeStatus" checked'), true);
   v.status.supportedFeatures = ['computerUse'];
   assert.equal(ui.canApply(v), false);
+});
+
+test('the packed Windows Fast switch identifies its legacy patch and can be upgraded in place', () => {
+  const v = fixture();
+  v.status.platform = 'windows';
+  v.status.installation.requiresSigning = false;
+  v.status.installation.state = 'upgradeAvailable';
+  v.status.selection = { ...ui.emptySelection(), fastModeStatus: true };
+  v.draft = { ...v.status.selection };
+  v.nativeFastState = 'outdated';
+  v.search = '默认的 Fast 禁用值';
+  assert.match(ui.renderFeatures(v), /data-feature-id="fast-mode-status"[\s\S]*?待升级/);
+  assert.equal(ui.canApply(v), true);
+  v.nativeFastState = 'patched';
+  assert.match(ui.renderFeatures(v), /data-feature-id="fast-mode-status"[\s\S]*?已安装/);
+  v.nativeFastState = undefined;
+  assert.doesNotMatch(ui.renderFeatures(v), /data-feature-id="fast-mode-status"/);
+});
+
+test('overview, recovery and diagnostics use native Fast status instead of the launcher ledger', () => {
+  const shell = require(path.join(output, 'shell.js'));
+  const state = {
+    native: fixture().status,
+    fastmode: { nativeFast: true, renderer: { native: true, state: 'outdated' }, settings: { installed: true } },
+  };
+  assert.doesNotMatch(shell.renderOverview(state), /wrapper/);
+  assert.match(shell.renderBackups(state), /还原官方应用也会移除原生 Fast 补丁/);
+  assert.match(shell.renderDiagnostics(state), /原生 Fast 补丁待升级/);
+  state.fastmode.renderer.state = 'pristine';
+  state.fastmode.settings.lastFailure = '<script>error</script>';
+  const report = shell.renderDiagnostics(state);
+  assert.match(report, /原生 Fast 补丁未安装/);
+  assert.doesNotMatch(report, /<script>/);
+  state.fastmode.nativeFast = false;
+  assert.match(shell.renderBackups(state), /Fast Mode 的 wrapper/);
 });
 
 const updates = require(path.join(output, 'desktop-update.js'));

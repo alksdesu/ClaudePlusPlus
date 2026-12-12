@@ -102,6 +102,17 @@ fn apply_unify_all() -> Result<Vec<UnifyReport>, String> {
 }
 
 #[tauri::command(async)]
+fn repair_code_dirs() -> Result<usize, String> {
+    ensure_desktop_stopped()?;
+    #[cfg(windows)]
+    {
+        unify::repair_code_dirs(&discovery::scan_combos().combos).map_err(|e| format!("{e:#}"))
+    }
+    #[cfg(not(windows))]
+    Err("仅 Windows 需要修复 Code 会话目录联接".into())
+}
+
+#[tauri::command(async)]
 fn restore_combo(path: String, org_id: String) -> Result<(), String> {
     ensure_desktop_stopped()?;
     unify::restore_combo(&PathBuf::from(path), &org_id).map_err(|e| format!("{e:#}"))
@@ -110,6 +121,16 @@ fn restore_combo(path: String, org_id: String) -> Result<(), String> {
 fn canonical_code_dir() -> Result<PathBuf, String> {
     let report = discovery::scan_combos();
     migrate::canonical_code_dir_from(&report.combos).ok_or_else(|| "未发现任何 code 会话池".into())
+}
+
+// Desktop may switch accounts after the user makes a selection. Only write to
+// a fresh scan result, and only if it still matches the displayed directory.
+fn checked_code_dir(expected: &str) -> Result<PathBuf, String> {
+    let current = canonical_code_dir()?;
+    if current != std::path::Path::new(expected) {
+        return Err("Code 会话目录已变化，请重新扫描并确认账号后再操作".into());
+    }
+    Ok(current)
 }
 
 #[tauri::command(async)]
@@ -121,6 +142,7 @@ fn list_desktop_sessions() -> Result<Vec<DesktopSession>, String> {
 fn register_sessions(
     session_ids: Vec<String>,
     policy: String,
+    expected_code_dir: String,
 ) -> Result<Vec<RegisterReport>, String> {
     ensure_desktop_stopped()?;
     let policy = match policy.as_str() {
@@ -128,7 +150,7 @@ fn register_sessions(
         "revive" => ConflictPolicy::Revive,
         _ => ConflictPolicy::Skip,
     };
-    let code_dir = canonical_code_dir()?;
+    let code_dir = checked_code_dir(&expected_code_dir)?;
     let report = discovery::scan_all();
     let mut results = Vec::new();
     // 同批次内已注册的组：挡住一次提交里勾了同组多个分支的情况
@@ -176,9 +198,10 @@ fn register_sessions(
 fn unregister_sessions(
     metadata_files: Vec<String>,
     hard_delete: bool,
+    expected_code_dir: String,
 ) -> Result<Vec<UnregisterReport>, String> {
     ensure_desktop_stopped()?;
-    let code_dir = canonical_code_dir()?;
+    let code_dir = checked_code_dir(&expected_code_dir)?;
     let mut results = Vec::new();
     for file in metadata_files {
         match migrate::unregister_desktop_session(&code_dir, &file, hard_delete) {
@@ -213,10 +236,11 @@ fn list_tombstones() -> Result<Vec<TombstoneInfo>, String> {
 fn purge_tombstones(
     file_names: Vec<String>,
     delete_transcripts: bool,
+    expected_code_dir: String,
 ) -> Result<Vec<PurgeOutcome>, String> {
     ensure_desktop_stopped()?;
     Ok(migrate::purge_tombstones(
-        &canonical_code_dir()?,
+        &checked_code_dir(&expected_code_dir)?,
         &cli_projects_dir()?,
         &file_names,
         delete_transcripts,
@@ -238,9 +262,10 @@ pub struct DeleteReport {
 fn delete_sessions(
     cli_session_ids: Vec<String>,
     metadata_files: Vec<String>,
+    expected_code_dir: String,
 ) -> Result<Vec<DeleteReport>, String> {
     ensure_desktop_stopped()?;
-    let code_dir = canonical_code_dir()?;
+    let code_dir = checked_code_dir(&expected_code_dir)?;
     let projects_dir = cli_projects_dir()?;
     let mut results = Vec::new();
     let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -431,11 +456,15 @@ fn promptblock_status() -> promptblock::Status {
 
 #[tauri::command(async)]
 fn promptblock_apply(id: String) -> Result<String, String> {
+    #[cfg(windows)]
+    let _guard = fastmode::change_lock().map_err(|e| e.to_string())?;
     promptblock::apply(&id).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command(async)]
 fn promptblock_restore(id: String) -> Result<String, String> {
+    #[cfg(windows)]
+    let _guard = fastmode::change_lock().map_err(|e| e.to_string())?;
     promptblock::restore(&id).map_err(|e| format!("{e:#}"))
 }
 
@@ -516,6 +545,7 @@ pub fn run() {
             desktop_running,
             plan_unify_all,
             apply_unify_all,
+            repair_code_dirs,
             restore_combo,
             list_desktop_sessions,
             register_sessions,
@@ -554,7 +584,8 @@ pub fn run() {
             });
 
             let open = MenuItem::with_id(app, "open", "打开 Claude++", true, None::<&str>)?;
-            let rescan = MenuItem::with_id(app, "rescan", "立即扫描并归一", true, None::<&str>)?;
+            let rescan_label = if cfg!(windows) { "立即扫描并归一 Cowork" } else { "立即扫描并归一" };
+            let rescan = MenuItem::with_id(app, "rescan", rescan_label, true, None::<&str>)?;
             let pause = MenuItem::with_id(app, "pause", "暂停自动守护", true, None::<&str>)?;
             let resume = MenuItem::with_id(app, "resume", "恢复自动守护", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
@@ -579,7 +610,7 @@ pub fn run() {
                                     let _ = app.emit("unify-auto", summary);
                                 }
                                 Ok(None) => {
-                                    let _ = app.emit("unify-noop", "已全部归一");
+                                    let _ = app.emit("unify-noop", "没有需要归一的目录");
                                 }
                                 Err(error) => {
                                     let _ = app.emit("unify-error", format!("{error:#}"));

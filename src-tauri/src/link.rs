@@ -1,5 +1,5 @@
 //! 目录链接的跨平台抽象：Windows 用 NTFS junction，Unix 用目录 symlink。
-//! 两者对 Desktop（Node readdir）都是透明解引用，语义等价。
+//! Windows Desktop 的 Code 私有目录要求普通文件夹，不能使用目录联接。
 
 use std::io;
 use std::path::{Path, PathBuf};

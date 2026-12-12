@@ -263,8 +263,9 @@ impl Archive {
 
     /// 规则路径按字面标记预筛再交给规则精确判定，不依赖带哈希的 chunk 名。
     /// 几百个入口只有命中的那个参与后续逻辑，完整性校验也只对它做
-    fn locate_marker(&mut self, marker: &str, label: &str) -> Result<(String, String)> {
-        self.locate_markers(&[marker], label)
+    fn locate_main(&mut self) -> Result<(String, String)> {
+        // Desktop 19 moved the self-hosted choice to an early return.
+        self.locate_markers(&[".selfHostedSessions?", ".iosSimulatorEnabled?"], "原生配置")
     }
 
     fn locate_prewarm(&mut self) -> Result<(String, String)> {
@@ -311,7 +312,6 @@ pub(super) fn header_hash(path: &Path) -> Result<String> {
     Ok(hash(&Archive::open(path)?.raw_header))
 }
 
-const MAIN_MARKER: &str = ".selfHostedSessions?";
 const PREWARM_MARKER: &str = "async sparePrewarmSupport(){";
 
 /// 规则路径：结构化锚点现场识别，不需要逐版本记录
@@ -320,13 +320,22 @@ pub(super) fn rules_selection(
     platform: rules::Platform,
 ) -> Result<super::native::Selection> {
     let mut archive = Archive::open(path)?;
-    let (_, main) = archive.locate_marker(MAIN_MARKER, "原生配置")?;
+    let (_, main) = archive.locate_main()?;
     let mask = rules::main_mask(&main, platform)?;
     let (name, prewarm) = archive.locate_prewarm()?;
     ensure!(
         rules::fast_start_installed(&prewarm)? != Some(true) || mask & rules::FAST_STATUS != 0,
         "Fast 启动设置与模型入口状态不一致"
     );
+    if platform == rules::Platform::Windows && mask & rules::FAST_STATUS != 0 {
+        let env = rules::fast_environment_installed(&main)?;
+        ensure!(
+            env == rules::remote_fast_installed(&prewarm)?,
+            "本地和远程 Fast 默认环境不一致"
+        );
+        let gateway = rules::gateway_installed(&prewarm)?;
+        ensure!(!gateway || env, "Fast 网关设置缺少本机环境支持");
+    }
     let uses_rollout = rules::prewarm_uses_rollout(&prewarm)?;
     let claim = archive.prewarm_claim(&prewarm)?;
     let (_, gate) = archive.prewarm_gate(name, prewarm)?;
@@ -348,12 +357,20 @@ pub(super) fn rules_selection(
 }
 
 pub(super) fn rules_upgrade_needed(path: &Path) -> Result<bool> {
+    fast_upgrade_needed(path, rules::Platform::Macos)
+}
+
+pub(super) fn fast_upgrade_needed(path: &Path, platform: rules::Platform) -> Result<bool> {
     let mut archive = Archive::open(path)?;
-    let (_, main) = archive.locate_marker(MAIN_MARKER, "原生配置")?;
+    let (_, main) = archive.locate_main()?;
+    if rules::fast_main_installed(&main)? != Some(true) {
+        return Ok(false);
+    }
     let (_, sessions) = archive.locate_prewarm()?;
     Ok(rules::fast_main_upgrade_needed(&main)?
-        || rules::fast_main_installed(&main)? == Some(true)
-            && rules::fast_start_installed(&sessions)? == Some(false))
+        || rules::fast_start_installed(&sessions)? == Some(false)
+        || platform == rules::Platform::Windows
+            && (!rules::fast_environment_installed(&main)? || !rules::gateway_installed(&sessions)?))
 }
 
 pub(super) fn patch_with_rules(
@@ -368,11 +385,15 @@ pub(super) fn patch_with_rules(
     );
     let mut archive = Archive::open(path)?;
     let (_, prewarm) = archive.locate_prewarm()?;
+    if platform == rules::Platform::Windows && mask & rules::FAST_STATUS != 0 {
+        ensure!(!rules::remote_fast_installed(&prewarm)?, "远程默认环境已修改");
+        ensure!(!rules::gateway_installed(&prewarm)?, "Fast 网关配置已修改");
+    }
     let main_mask = if rules::prewarm_uses_rollout(&prewarm)? { mask } else { mask & !rules::PREWARM };
     drop(archive);
     if main_mask != 0 {
         let mut archive = Archive::open(path)?;
-        let (name, main) = archive.locate_marker(MAIN_MARKER, "原生配置")?;
+        let (name, main) = archive.locate_main()?;
         let modified = rules::patch_main(&main, platform, main_mask)?;
         replace_entry(path, archive, &name, modified.as_bytes())?;
     }
@@ -392,8 +413,15 @@ pub(super) fn patch_with_rules(
     if mask & rules::FAST_STATUS != 0 {
         let mut archive = Archive::open(path)?;
         let (name, sessions) = archive.locate_prewarm()?;
+        let mut modified = sessions.clone();
         if rules::fast_start_installed(&sessions)?.is_some() {
-            let modified = rules::patch_fast_start(&sessions)?;
+            modified = rules::patch_fast_start(&modified)?;
+        }
+        if platform == rules::Platform::Windows {
+            modified = rules::patch_remote_fast(&modified)?;
+            modified = rules::patch_gateway(&modified)?;
+        }
+        if modified != sessions {
             replace_entry(path, archive, &name, modified.as_bytes())?;
         }
     }
@@ -407,7 +435,7 @@ pub(super) fn patch_with_rules(
 #[cfg(target_os = "macos")]
 pub(super) fn validate_rules(path: &Path) -> Result<()> {
     let mut archive = Archive::open(path)?;
-    let (_, main) = archive.locate_marker(MAIN_MARKER, "原生配置")?;
+    let (_, main) = archive.locate_main()?;
     if rules::main_mask(&main, rules::Platform::Macos)? == 0 {
         let (name, prewarm) = archive.locate_prewarm()?;
         let mask = rules::Platform::Macos.supported();
@@ -1196,7 +1224,7 @@ mod tests {
                 patch_with_rules(&path, platform, selected).unwrap();
                 assert_eq!(rules_selection(&path, platform).unwrap(), selected);
                 let mut archive = Archive::open(&path).unwrap();
-                let (_, patched) = archive.locate_marker(MAIN_MARKER, "原生配置").unwrap();
+                let (_, patched) = archive.locate_main().unwrap();
                 assert!(!patched.contains("4237076858"));
                 if bits & 3 == 0 {
                     assert_eq!(patched, main);
@@ -1207,6 +1235,39 @@ mod tests {
                 assert_eq!(patched.contains("third_party"), !selected.prewarm);
             }
         }
+    }
+
+    #[test]
+    fn windows_fast_distinguishes_legacy_installations_from_partial_updates() {
+        use rules::fast_fixture::{ENVIRONMENT, GATEWAY, MODELS, SESSIONS};
+        let windows = rules::Platform::Windows;
+        let main = format!("{RULES_MAIN}{MODELS}{ENVIRONMENT}");
+        let sessions = format!("{RULES_PREWARM}{SESSIONS}{GATEWAY}");
+        let old = rules::patch_fast_main(&main).unwrap();
+        let selected = super::super::native::Selection { fast_mode_status: true, ..Default::default() };
+        let (_dir, path) = fixture(&[("index.main.js", &main), ("index.sessions.js", &sessions)]);
+        assert!(!fast_upgrade_needed(&path, windows).unwrap());
+        patch_with_rules(&path, windows, selected).unwrap();
+        assert_eq!(rules_selection(&path, windows).unwrap(), selected);
+        assert!(!fast_upgrade_needed(&path, windows).unwrap());
+        let mut archive = Archive::open(&path).unwrap();
+        let (_, patched_main) = archive.locate_main().unwrap();
+        let (_, patched_sessions) = archive.locate_prewarm().unwrap();
+        let (_dir, legacy) = fixture(&[("index.main.js", &old), ("index.sessions.js", &sessions)]);
+        assert_eq!(rules_selection(&legacy, windows).unwrap(), selected);
+        assert!(fast_upgrade_needed(&legacy, windows).unwrap());
+        let old_sessions = rules::patch_remote_fast(&sessions).unwrap();
+        let (_dir, previous) = fixture(&[("index.main.js", &patched_main), ("index.sessions.js", &old_sessions)]);
+        assert_eq!(rules_selection(&previous, windows).unwrap(), selected);
+        assert!(fast_upgrade_needed(&previous, windows).unwrap());
+        for (m, s) in [(&old, &patched_sessions), (&patched_main, &sessions)] {
+            let (_dir, partial) = fixture(&[("index.main.js", m), ("index.sessions.js", s)]);
+            assert!(rules_selection(&partial, windows).is_err());
+        }
+        let (_dir, missing) = fixture(&[("index.main.js", &main), ("index.sessions.js", RULES_PREWARM)]);
+        let before = fs::read(&missing).unwrap();
+        assert!(patch_with_rules(&missing, windows, selected).is_err());
+        assert_eq!(fs::read(missing).unwrap(), before);
     }
 
     #[test]

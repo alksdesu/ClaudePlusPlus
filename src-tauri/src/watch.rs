@@ -76,8 +76,7 @@ impl WatchState {
     }
 }
 
-/// Merge every non-junction, non-canonical combo. Returns a human summary
-/// when anything was merged.
+/// Merge eligible pools. Windows Code directories never enter the merge plan.
 pub fn unify_new_combos() -> anyhow::Result<Option<String>> {
     let report = discovery::scan_combos();
     let mut merged = 0usize;

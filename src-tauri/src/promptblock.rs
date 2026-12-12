@@ -160,7 +160,7 @@ const NEEDLES: &[Needle] = &[
 
 /* ---------- 补丁引擎 ---------- */
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct PlannedEdit {
     offset: usize,
     original: Vec<u8>,
@@ -221,6 +221,24 @@ fn write_edits(data: &mut [u8], edits: &[PlannedEdit], revert: bool) {
         let bytes = if revert { &edit.original } else { &edit.patched };
         data[edit.offset..edit.offset + bytes.len()].copy_from_slice(bytes);
     }
+}
+
+// The signed Windows x64 build shipped with Desktop 19.9903 has one copy
+// of each text. Never infer that layout from a partial match or file name.
+#[cfg(any(test, not(target_os = "macos")))]
+fn windows_edits(data: &[u8]) -> Result<(Vec<PlannedEdit>, BTreeMap<String, usize>)> {
+    use sha2::{Digest, Sha256};
+    const BUILD_345: &str = "80e6fb7edc7adc550fb0845e47e0b260ab1b94bd7a32c12e501966723a0da6e2";
+    if data.len() != 307_703_968 || format!("{:x}", Sha256::digest(data)) != BUILD_345 {
+        return plan_edits(data, NEEDLES);
+    }
+    let profile: Vec<_> = NEEDLES.iter().map(|needle| Needle {
+        min_hits: if needle.text == "tengu_heron_brook" { 2 } else { 1 },
+        ..*needle
+    }).collect();
+    let (edits, hits) = plan_edits(data, &profile)?;
+    ensure!(edits.len() == 15 && hits.len() == 9, "2.1.345 的文本布局与已验证版本不一致");
+    Ok((edits, hits))
 }
 
 /* ---------- journal ---------- */
@@ -428,13 +446,108 @@ fn official_size(path: &Path) -> bool {
     fs::metadata(path).map(|m| m.is_file() && m.len() > MIN_OFFICIAL_BYTES && m.len() <= MAX_EXE).unwrap_or(false)
 }
 
+#[cfg(windows)]
+fn verified_cli_original(source: &Path, entry: &InstallJournal) -> Result<Vec<u8>> {
+    ensure!(signature_matches(source, entry), "CLI 与提示词记录的文件签名不符");
+    ensure!(
+        !entry.edits.is_empty() && entry.edits.len() <= NEEDLES.len() * MAX_HITS_PER_NEEDLE
+            && entry.edits.iter().all(|edit| edit.offset < entry.file_len),
+        "提示词记录的数量或偏移异常"
+    );
+    let mut data = fs::read(source)?;
+    let edits = planned_from_records(&entry.edits)?;
+    let mut previous_end = 0;
+    for edit in &edits {
+        let end = edit.offset.checked_add(edit.patched.len()).context("提示词记录偏移溢出")?;
+        ensure!(
+            edit.offset >= previous_end && edit.original.len() == edit.patched.len()
+                && data.get(edit.offset..end) == Some(edit.patched.as_slice()),
+            "提示词记录与 CLI 字节不符"
+        );
+        previous_end = end;
+    }
+    write_edits(&mut data, &edits, true);
+    // 只迁移能由现有规则完整复现的补丁，不能凭记录把未知修改带进当前 CLI。
+    let (expected, hits) = windows_edits(&data)?;
+    ensure!(edits == expected && entry.segment_hits == hits, "提示词记录与已知补丁不一致");
+    Ok(data)
+}
+
+#[cfg(windows)]
+fn migrate_fast_cli_with_journal(dir: &Path, journal_path: &Path) -> Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    let plain = dir.join("claude.exe");
+    let real = dir.join("claude-real.exe");
+    let mut journal = load_journal_from(journal_path);
+    let saved = journal.installs.get_mut("bundled").filter(|entry| Path::new(&entry.exe_path) == real);
+    let has_real = match real.symlink_metadata() {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    if !has_real && saved.is_none() {
+        return Ok(false);
+    }
+    for path in [&plain, &real].into_iter().take(if has_real { 2 } else { 1 }) {
+        let meta = path.symlink_metadata()?;
+        ensure!(
+            meta.is_file() && meta.file_attributes() & 0x400 == 0
+                && meta.len() > MIN_OFFICIAL_BYTES && meta.len() <= MAX_EXE,
+            "{} 不是可迁移的 CLI 普通文件", path.display()
+        );
+    }
+    let identical = has_real && crate::fastmode::identical_cli_files(&plain, &real);
+    if let Some(entry) = saved {
+        if let Some(version) = entry.cli_version.as_deref() {
+            ensure!(
+                dir.ancestors().take(2).any(|p| p.file_name().and_then(|s| s.to_str()) == Some(version)),
+                "提示词记录与当前 CLI 版本不符"
+            );
+        }
+        let original = verified_cli_original(if has_real { &real } else { &plain }, entry)?;
+        if has_real && !identical {
+            let mut active = fs::File::open(&plain)?;
+            ensure!(active.metadata()?.len() == original.len() as u64, "当前 CLI 与备份长度不符，已保留两份文件");
+            let mut buf = vec![0; 256 * 1024];
+            for chunk in original.chunks(buf.len()) {
+                active.read_exact(&mut buf[..chunk.len()])?;
+                ensure!(&buf[..chunk.len()] == chunk, "还原提示词后仍与当前 CLI 不同，已保留两份文件");
+            }
+            drop(active);
+            fs::rename(&real, &plain).context("迁移已验证的 CLI 提示词补丁")?;
+        }
+        // 换名不改变签名，写回中断时可按已还原 wrapper 的路径继续。
+        entry.exe_path = plain.display().to_string();
+        (entry.file_len, entry.mtime_ms) = file_signature(&plain)?;
+        save_journal_to(journal_path, &journal).context("更新 CLI 提示词记录失败，请重试迁移")?;
+    } else {
+        ensure!(identical, "两份 CLI 不同，缺少对应的提示词记录，已保留两份文件");
+    }
+    if identical {
+        fs::remove_file(&real).context("清理相同的 CLI 副本")?;
+    }
+    Ok(true)
+}
+
+#[cfg(windows)]
+pub(crate) fn migrate_fast_cli(dir: &Path) -> Result<bool> {
+    migrate_fast_cli_with_journal(dir, &journal_path())
+}
+
 /// wrapper 部署后官方本体在 claude-real.exe，否则就是 claude.exe 自己
 #[cfg(not(target_os = "macos"))]
 fn official_exe_in(dir: &Path) -> Result<PathBuf> {
     let real = dir.join("claude-real.exe");
     let plain = dir.join("claude.exe");
     match (official_size(&real), official_size(&plain)) {
-        (true, true) => bail!("claude.exe 与 claude-real.exe 都是完整 CLI，目录状态异常"),
+        #[cfg(windows)]
+        (true, true) if crate::fastmode::identical_cli_files(&plain, &real) => Ok(plain),
+        #[cfg(windows)]
+        (true, true) if load_journal_from(&journal_path()).installs.get("bundled").is_some_and(|entry| {
+            Path::new(&entry.exe_path) == plain && signature_matches(&plain, entry)
+                && probe_edits(&plain, &entry.edits).unwrap_or(false)
+        }) => Ok(plain),
+        (true, true) => bail!("发现两份内容不同的完整 CLI，请先核对当前版本和备份"),
         (true, false) => Ok(real),
         (false, true) => Ok(plain),
         (false, false) => bail!("目录里没有官方 CLI 本体"),
@@ -461,6 +574,39 @@ fn npm_like_install(id: &str, kind: &str, package_dir: &Path) -> Option<Install>
         version: package_version(package_dir),
         problem: None,
     })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn add_path_packages(installs: &mut Vec<Install>, prefixes: impl Iterator<Item = PathBuf>) {
+    use sha2::{Digest, Sha256};
+    // A custom npm prefix can live outside AppData. Only inspect npm shims
+    // and package metadata, without executing programs found on PATH.
+    let mut paths: HashSet<_> = installs.iter()
+        .filter_map(|i| fs::canonicalize(&i.exe).ok()).collect();
+    for prefix in prefixes {
+        if !prefix.is_absolute() || !prefix.join("claude.cmd").is_file() {
+            continue;
+        }
+        let package = prefix.join("node_modules").join("@anthropic-ai").join("claude-code");
+        let Ok(metadata) = fs::read_to_string(package.join("package.json")) else { continue };
+        let Ok(meta) = serde_json::from_str::<serde_json::Value>(&metadata) else { continue };
+        if meta["name"] != "@anthropic-ai/claude-code" {
+            continue;
+        }
+        let exe = package.join("bin").join("claude.exe");
+        let Ok(path) = fs::canonicalize(&exe) else { continue };
+        if !official_size(&exe) || !paths.insert(path.clone()) {
+            continue;
+        }
+        let key = format!("{:x}", Sha256::digest(path.to_string_lossy().to_lowercase().as_bytes()));
+        installs.push(Install {
+            id: format!("npm-{}", &key[..16]),
+            kind: "npm 全局（自定义目录）".into(),
+            exe,
+            version: meta["version"].as_str().map(String::from),
+            problem: None,
+        });
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -505,6 +651,9 @@ fn discover() -> Vec<Install> {
         if official_size(&exe) {
             installs.push(Install { id: "local-bin".into(), kind: "原生安装".into(), exe, version: None, problem: None });
         }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        add_path_packages(&mut installs, std::env::split_paths(&path));
     }
     installs
 }
@@ -622,7 +771,7 @@ pub fn apply(id: &str) -> Result<String> {
     }
     clear_leftovers(&install.exe)?;
     let mut data = fs::read(&install.exe).context("读取 CLI exe")?;
-    let (edits, segment_hits) = plan_edits(&data, NEEDLES)?;
+    let (edits, segment_hits) = windows_edits(&data)?;
     write_edits(&mut data, &edits, false);
     let mut note = swap_in(&install.exe, &data)?;
     if let Err(error) = smoke_test(&install.exe) {
@@ -705,7 +854,7 @@ mod tests {
     fn real_cli_prompt_roundtrip() {
         let source = PathBuf::from(std::env::var_os("CLAUDEPP_TEST_CLI").expect("CLAUDEPP_TEST_CLI"));
         let original = fs::read(&source).unwrap();
-        let (edits, hits) = plan_edits(&original, NEEDLES).unwrap();
+        let (edits, hits) = windows_edits(&original).unwrap();
         assert_eq!(hits.len(), 9);
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("claude.exe");
@@ -723,6 +872,153 @@ mod tests {
         assert_eq!(smoke_test(&exe).unwrap(), version);
         assert_eq!(fs::read(&source).unwrap(), original);
         println!("{version}: {} segments, {} edits, startup and exact restoration passed", hits.len(), edits.len());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn custom_npm_prefix_is_deduplicated_and_requires_package_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("node_modules/@anthropic-ai/claude-code");
+        fs::create_dir_all(package.join("bin")).unwrap();
+        let exe = package.join("bin/claude.exe");
+        fs::File::create(&exe).unwrap().set_len(MIN_OFFICIAL_BYTES + 1).unwrap();
+        fs::write(root.path().join("claude.cmd"), "").unwrap();
+        let mut installs = Vec::new();
+        let prefixes = || [root.path().to_path_buf(), root.path().to_path_buf()].into_iter();
+        fs::write(package.join("package.json"), r#"{"name":"other"}"#).unwrap();
+        add_path_packages(&mut installs, prefixes());
+        assert!(installs.is_empty());
+        fs::write(package.join("package.json"), r#"{"name":"@anthropic-ai/claude-code","version":"2.1.336"}"#).unwrap();
+        add_path_packages(&mut installs, prefixes());
+        add_path_packages(&mut installs, prefixes());
+        assert_eq!(installs.len(), 1);
+        assert_eq!(installs[0].version.as_deref(), Some("2.1.336"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn identical_bundled_files_select_the_active_cli_but_different_files_are_ambiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("claude.exe");
+        let saved = dir.path().join("claude-real.exe");
+        fs::File::create(&plain).unwrap().set_len(MIN_OFFICIAL_BYTES + 1).unwrap();
+        fs::copy(&plain, &saved).unwrap();
+        assert_eq!(official_exe_in(dir.path()).unwrap(), plain);
+        fs::write(&saved, vec![1; MIN_OFFICIAL_BYTES as usize + 1]).unwrap();
+        assert!(official_exe_in(dir.path()).is_err());
+    }
+
+    #[cfg(windows)]
+    fn fast_cli_pair(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = root.join("2.1.335/0123456789ab");
+        fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("claude.exe");
+        let real = dir.join("claude-real.exe");
+        let ledger = root.join("promptblock.json");
+        let mut data = vec![0; MIN_OFFICIAL_BYTES as usize];
+        for needle in NEEDLES {
+            for _ in 0..needle.min_hits {
+                data.extend_from_slice(needle.text.as_bytes());
+                data.push(0);
+            }
+        }
+        fs::write(&plain, &data).unwrap();
+        let (edits, segment_hits) = windows_edits(&data).unwrap();
+        write_edits(&mut data, &edits, false);
+        fs::write(&real, data).unwrap();
+        let (file_len, mtime_ms) = file_signature(&real).unwrap();
+        let entry = InstallJournal {
+            exe_path: real.display().to_string(),
+            cli_version: Some("2.1.335".into()),
+            file_len,
+            mtime_ms,
+            applied_at: now_iso(),
+            segment_hits,
+            edits: record_edits(&edits),
+        };
+        let mut journal = Journal::default();
+        journal.installs.insert("bundled".into(), entry.clone());
+        journal.installs.insert("npm".into(), entry);
+        save_journal_to(&ledger, &journal).unwrap();
+        (plain, real, ledger)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fast_cli_migration_preserves_exact_restoration_and_other_installs() {
+        let root = tempfile::tempdir().unwrap();
+        let (plain, real, ledger) = fast_cli_pair(root.path());
+        let dir = plain.parent().unwrap();
+        let original = fs::read(&plain).unwrap();
+        let patched = fs::read(&real).unwrap();
+        assert!(migrate_fast_cli_with_journal(dir, &ledger).unwrap());
+        assert!(!real.exists());
+        assert_eq!(fs::read(&plain).unwrap(), patched);
+        let journal = load_journal_from(&ledger);
+        let entry = &journal.installs["bundled"];
+        assert_eq!(Path::new(&entry.exe_path), plain);
+        assert_eq!(Path::new(&journal.installs["npm"].exe_path), real);
+        assert_eq!(verified_cli_original(&plain, entry).unwrap(), original);
+        assert!(!migrate_fast_cli_with_journal(dir, &ledger).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fast_cli_migration_resumes_when_only_the_ledger_needs_updating() {
+        let root = tempfile::tempdir().unwrap();
+        let (plain, real, ledger) = fast_cli_pair(root.path());
+        let dir = plain.parent().unwrap();
+        let patched = fs::read(&real).unwrap();
+        let blocked = ledger.with_extension("json.tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(migrate_fast_cli_with_journal(dir, &ledger).is_err());
+        assert!(!real.exists());
+        assert_eq!(fs::read(&plain).unwrap(), patched);
+        fs::remove_dir(blocked).unwrap();
+        assert!(migrate_fast_cli_with_journal(dir, &ledger).unwrap());
+        let entry = &load_journal_from(&ledger).installs["bundled"];
+        assert_eq!(Path::new(&entry.exe_path), plain);
+        assert!(signature_matches(&plain, entry));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fast_cli_migration_requires_a_matching_build_and_known_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let (plain, real, ledger) = fast_cli_pair(root.path());
+        let dir = plain.parent().unwrap();
+        let mut original = fs::read(&plain).unwrap();
+        let patched = fs::read(&real).unwrap();
+        original[0] = 1;
+        fs::write(&plain, &original).unwrap();
+        assert!(migrate_fast_cli_with_journal(dir, &ledger).is_err());
+        let mut journal = load_journal_from(&ledger);
+        let entry = journal.installs.get_mut("bundled").unwrap();
+        entry.edits.insert(0, EditRecord { offset: 0, original: BASE64.encode([1]), patched: BASE64.encode([0]) });
+        save_journal_to(&ledger, &journal).unwrap();
+        assert!(migrate_fast_cli_with_journal(dir, &ledger).is_err());
+        journal.installs.get_mut("bundled").unwrap().edits[0].offset = u64::MAX;
+        save_journal_to(&ledger, &journal).unwrap();
+        assert!(migrate_fast_cli_with_journal(dir, &ledger).is_err());
+        journal.installs.get_mut("bundled").unwrap().exe_path = root.path().join("claude-real.exe").display().to_string();
+        save_journal_to(&ledger, &journal).unwrap();
+        assert!(migrate_fast_cli_with_journal(dir, &ledger).is_err());
+        assert_eq!(fs::read(&plain).unwrap(), original);
+        assert_eq!(fs::read(&real).unwrap(), patched);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fast_cli_migration_only_removes_identical_untracked_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let (plain, real, ledger) = fast_cli_pair(root.path());
+        let dir = plain.parent().unwrap();
+        fs::remove_file(&ledger).unwrap();
+        assert!(migrate_fast_cli_with_journal(dir, &ledger).is_err());
+        fs::copy(&plain, &real).unwrap();
+        assert!(migrate_fast_cli_with_journal(dir, &ledger).unwrap());
+        assert!(plain.is_file() && !real.exists() && !ledger.exists());
+        assert!(!migrate_fast_cli_with_journal(dir, &ledger).unwrap());
     }
 
     #[test]
@@ -851,7 +1147,7 @@ mod tests {
         let exe = dir.path().join("claude.exe");
         fs::copy(&source, &exe).unwrap();
         let original = fs::read(&exe).unwrap();
-        let (edits, hits) = plan_edits(&original, NEEDLES).unwrap();
+        let (edits, hits) = windows_edits(&original).unwrap();
         eprintln!("segments: {hits:?}, edits: {}", edits.len());
         let mut patched = original.clone();
         write_edits(&mut patched, &edits, false);

@@ -1,5 +1,4 @@
-//! Claude Desktop 3p Fast Mode：wrapper 顶替 bundled CLI 注入 fastMode；Windows 直接 patch，macOS 通过原生增强安装开关
-//! macOS 的状态显示补丁由原生增强的整包重签流程管理。
+//! Windows 打包版使用原生 Fast 开关。旧版 Windows 和 macOS 仍通过 wrapper 启动 CLI。
 
 // Windows / macOS 之外只有 stub，共享的 wrapper 与统计逻辑在那里用不到
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
@@ -42,7 +41,7 @@ pub enum RendererState {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RendererInfo {
-    /// renderer 由「功能增强」页的原生开关接管，这里只管 wrapper
+    /// 原生开关与其他 Desktop 功能共享同一份还原记录
     pub native: bool,
     pub file: Option<String>,
     pub state: RendererState,
@@ -100,6 +99,7 @@ pub struct SpeedStats {
 #[serde(rename_all = "camelCase")]
 pub struct FastModeStatus {
     pub supported: bool,
+    pub native_fast: bool,
     pub desktop_version: Option<String>,
     pub msix_path: Option<PathBuf>,
     pub cli_version: Option<String>,
@@ -314,13 +314,16 @@ fn stray_stash_fate(version_slot: SlotOccupant, builds: &[(SlotOccupant, bool)])
     StrayStash::Keep
 }
 
-/// 空出 wrapper 的位置。官方本体改名让位；若官方已被 Desktop 重新下载覆盖，以新官方为准。
+/// 旧版 Windows 部署前必须保留所有无法识别的 CLI 副本。
 /// macOS 不走这条：那边官方本体一改名签名就失配，得连 bundle 一起挪
 #[cfg(windows)]
 fn stage_wrapper_slot(exe: &Path, real: &Path, slot: SlotOccupant) -> Result<()> {
     let name = dir_label(exe);
     let real_name = dir_label(real);
     match (slot, real.is_file()) {
+        (SlotOccupant::Official, true) if !identical_cli_files(exe, real) => {
+            anyhow::bail!("两份 CLI 内容不同，已保留原文件，请先核对提示词补丁")
+        }
         (SlotOccupant::Official, _) => {
             fs::rename(exe, real).with_context(|| format!("藏起官方 {name}"))?;
         }
@@ -340,9 +343,47 @@ fn stage_wrapper_slot(exe: &Path, real: &Path, slot: SlotOccupant) -> Result<()>
 }
 
 #[cfg(windows)]
+pub(crate) fn identical_cli_files(a: &Path, b: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    let compare = || -> std::io::Result<bool> {
+        let left = fs::symlink_metadata(a)?;
+        let right = fs::symlink_metadata(b)?;
+        if !left.is_file() || !right.is_file() || left.len() != right.len()
+            || left.len() <= 1024 * 1024 || (left.file_attributes() | right.file_attributes()) & 0x400 != 0
+        {
+            return Ok(false);
+        }
+        let mut a = fs::File::open(a)?;
+        let mut b = fs::File::open(b)?;
+        let (mut x, mut y) = (vec![0; 256 * 1024], vec![0; 256 * 1024]);
+        let mut remaining = left.len();
+        while remaining > 0 {
+            let n = remaining.min(x.len() as u64) as usize;
+            a.read_exact(&mut x[..n])?;
+            b.read_exact(&mut y[..n])?;
+            if x[..n] != y[..n] {
+                return Ok(false);
+            }
+            remaining -= n as u64;
+        }
+        Ok(a.metadata()?.len() == left.len() && b.metadata()?.len() == right.len())
+    };
+    compare().unwrap_or(false)
+}
+
+#[cfg(windows)]
 fn remove_wrapper_in(exe: &Path, real: &Path) -> Result<bool> {
     if !real.is_file() {
         return Ok(false);
+    }
+    // A Desktop refresh can replace the wrapper with a fresh full-size CLI.
+    // Restoring the old stash over it would roll back that update.
+    if fs::metadata(exe).is_ok_and(|m| m.len() > 1024 * 1024) {
+        if identical_cli_files(exe, real) {
+            fs::remove_file(real).context("清理完全相同的 CLI 副本")?;
+            return Ok(true);
+        }
+        anyhow::bail!("检测到两个不同的完整 CLI，已保留两份文件，未回退当前版本");
     }
     // 不能用 exists()：断链的软链它返回 false，可文件本身还占着位置
     if exe.symlink_metadata().is_ok() {
@@ -352,10 +393,33 @@ fn remove_wrapper_in(exe: &Path, real: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// 最近若干个 3p Desktop 会话里 Opus 5 / 4.8 回复的 usage.speed 分布；
-/// 状态栏的 Fast 标签有官方显示 bug，转录里的 speed 才是服务端实际给的
+fn count_speeds(tail: &[u8], stats: &mut SpeedStats, seen: &mut std::collections::HashSet<String>) {
+    for line in tail.split(|b| *b == b'\n').rev() {
+        if memchr::memmem::find(line, b"\"speed\"").is_none() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<serde_json::Value>(line) else { continue };
+        if entry["type"] != "assistant" || entry["entrypoint"] != "claude-desktop-3p" {
+            continue;
+        }
+        let message = &entry["message"];
+        let counter = match message["usage"]["speed"].as_str() {
+            Some("fast") => &mut stats.fast,
+            Some("standard") => &mut stats.standard,
+            _ => continue,
+        };
+        // 流式分段和分叉会话可以重复写入同一条回复。
+        let id = message["id"].as_str().or_else(|| entry["uuid"].as_str());
+        if id.is_some_and(|id| !id.is_empty() && !seen.insert(id.to_owned())) {
+            continue;
+        }
+        *counter += 1;
+    }
+}
+
 fn speed_stats() -> SpeedStats {
     let mut stats = SpeedStats::default();
+    let mut seen = std::collections::HashSet::new();
     let Some(projects) = crate::discovery::cli_projects_dir() else { return stats };
     let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
     for project in fs::read_dir(&projects).ok().into_iter().flatten().flatten() {
@@ -379,7 +443,7 @@ fn speed_stats() -> SpeedStats {
         let Ok(mut file) = fs::File::open(&path) else { continue };
         let mut head = vec![0u8; HEAD_BYTES];
         let read = file.read(&mut head).unwrap_or(0);
-        if !String::from_utf8_lossy(&head[..read]).contains("\"entrypoint\":\"claude-desktop-3p\"") {
+        if memchr::memmem::find(&head[..read], b"\"claude-desktop-3p\"").is_none() {
             continue;
         }
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -391,23 +455,14 @@ fn speed_stats() -> SpeedStats {
             continue;
         }
         stats.sessions += 1;
-        for line in String::from_utf8_lossy(&tail).lines() {
-            if !(line.contains("claude-opus-5") || line.contains("claude-opus-4-8")) {
-                continue;
-            }
-            if line.contains("\"speed\":\"fast\"") {
-                stats.fast += 1;
-            } else if line.contains("\"speed\":\"standard\"") {
-                stats.standard += 1;
-            }
-        }
+        count_speeds(&tail, &mut stats, &mut seen);
     }
     stats
 }
 
 /// 用脚本装过的机器：wrapper 或 patch 已在位但账本没记，认领下来自动守护才会接手
 fn adopt_existing(status: &FastModeStatus, settings: &mut FastModeSettings) -> bool {
-    if settings.installed {
+    if settings.installed || status.native_fast {
         return false;
     }
     if status.wrapper != WrapperState::Deployed
@@ -434,7 +489,7 @@ fn finish_status(mut status: FastModeStatus, adoption_path: Option<&Path>) -> Fa
 
 /// 账本只记确实生效的组件：没 patch 上的 renderer 不能顶着当前 Desktop 版本号
 fn record_live_versions(settings: &mut FastModeSettings, status: &FastModeStatus) -> bool {
-    let wrapper_live = status.wrapper == WrapperState::Deployed;
+    let wrapper_live = !status.native_fast && status.wrapper == WrapperState::Deployed;
     let renderer_live = status.renderer.state == RendererState::Patched;
     settings.patched_cli_version = status.cli_version.clone().filter(|_| wrapper_live);
     settings.patched_desktop_version = status.desktop_version.clone().filter(|_| renderer_live);
@@ -586,6 +641,11 @@ mod imp {
     const CLI_EXE: &str = "claude.exe";
     const REAL_EXE: &str = "claude-real.exe";
     const NATIVE_NOTE: &str = "原生 Fast 开关由「功能增强」页管理";
+    static CHANGE: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn change_lock() -> Result<std::sync::MutexGuard<'static, ()>> {
+        CHANGE.try_lock().map_err(|_| anyhow::anyhow!("正在修改 Desktop 补丁，请稍后重试"))
+    }
 
     fn slot_occupant(exe: &Path) -> SlotOccupant {
         match fs::metadata(exe).map(|m| m.len()) {
@@ -1055,7 +1115,12 @@ mod imp {
 
     fn wrapper_state(dir: &Path) -> WrapperState {
         let exe = dir.join(CLI_EXE);
-        let state = wrapper_state_from(slot_occupant(&exe), dir.join(REAL_EXE).is_file());
+        let real = dir.join(REAL_EXE);
+        let slot = slot_occupant(&exe);
+        if slot == SlotOccupant::Official && real.is_file() && identical_cli_files(&exe, &real) {
+            return WrapperState::Absent;
+        }
+        let state = wrapper_state_from(slot, real.is_file());
         if state == WrapperState::Deployed {
             return match fs::read(exe) {
                 Ok(bytes) if memchr::memmem::find(&bytes, wrapper_source_hash().as_bytes()).is_some() => state,
@@ -1245,7 +1310,13 @@ mod imp {
         Ok(out.join("\n"))
     }
 
-    fn renderer_info(msix_root: Option<&Path>) -> RendererInfo {
+    fn native_fast_target(version: &str, root: &Path) -> bool {
+        // 新版更新中可能暂时读不到资源，不能退回小启动器。
+        root.join("app").join(crate::computer_use::assets::PACKED).try_exists().unwrap_or(true)
+            || parse_version(version).is_some_and(|v| v[0] >= 19)
+    }
+
+    fn renderer_info(msix_root: Option<&Path>, native_fast: bool) -> RendererInfo {
         let not_found = RendererInfo {
             native: false,
             file: None,
@@ -1254,7 +1325,7 @@ mod imp {
         };
         let Some(root) = msix_root else { return not_found };
         let app = root.join("app");
-        if app.join(crate::computer_use::assets::PACKED).exists() {
+        if native_fast {
             let mut info = RendererInfo {
                 native: true,
                 file: Some("ion-dist.asar".into()),
@@ -1262,8 +1333,9 @@ mod imp {
                 missing_anchors: Vec::new(),
             };
             match crate::computer_use::packed_fast_state(&app) {
-                Ok(true) => info.state = RendererState::Patched,
-                Ok(false) => {},
+                Ok(Some(true)) => info.state = RendererState::Patched,
+                Ok(Some(false)) => info.state = RendererState::Outdated,
+                Ok(None) => {},
                 Err(error) => {
                     info.state = if error.downcast_ref::<std::io::Error>().is_some() {
                         RendererState::Unreadable
@@ -1314,14 +1386,16 @@ mod imp {
 
     fn snapshot(cli: Option<&CliInstall>) -> FastModeStatus {
         let msix = msix();
+        let native_fast = msix.as_ref().is_some_and(|(version, root)| native_fast_target(version, root));
         FastModeStatus {
-            supported: true,
+            supported: msix.is_some(),
+            native_fast,
             desktop_version: msix.as_ref().map(|(v, _)| v.clone()),
             msix_path: msix.as_ref().map(|(_, p)| p.clone()),
             cli_version: cli.map(|c| c.version.clone()),
             cli_dir: cli.map(|c| c.exe_dir.clone()),
             wrapper: cli.map(|c| wrapper_state(&c.exe_dir)).unwrap_or(WrapperState::NoCli),
-            renderer: renderer_info(msix.as_ref().map(|(_, p)| p.as_path())),
+            renderer: renderer_info(msix.as_ref().map(|(_, p)| p.as_path()), native_fast),
             settings: load_settings(),
             speed: SpeedStats::default(),
         }
@@ -1578,12 +1652,109 @@ mod imp {
         }
     }
 
+    fn retire_launcher(dir: &Path) -> Result<bool> {
+        use std::os::windows::fs::MetadataExt;
+        let exe = dir.join(CLI_EXE);
+        let real = dir.join(REAL_EXE);
+        for file in [&exe, &real] {
+            match file.symlink_metadata() {
+                Ok(m) => ensure!(m.is_file() && m.file_attributes() & 0x400 == 0, "CLI 路径不是普通文件"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let slot = slot_occupant(&exe);
+        if slot == SlotOccupant::Official {
+            return Ok(false);
+        }
+        ensure!(slot_occupant(&real) == SlotOccupant::Official, "找不到完整的 CLI 本体，未改写启动文件");
+        if slot == SlotOccupant::Wrapper {
+            let data = fs::read(&exe)?;
+            let legacy: Vec<_> = REAL_EXE.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            ensure!(
+                memchr::memmem::find(&data, wrapper_source_hash().as_bytes()).is_some()
+                    || (data.starts_with(b"MZ") && memchr::memmem::find(&data, &legacy).is_some()
+                        && memchr::memmem::find(&data, b"MergeFast").is_some()),
+                "无法确认旧启动器来源，保留原文件"
+            );
+        }
+        fs::rename(&real, &exe).context("还原官方 CLI 启动路径")?;
+        Ok(true)
+    }
+
+    fn migrate_native_cli(dir: Option<&Path>) -> Result<String> {
+        let Some(dir) = dir else { return Ok("未发现需要迁移的 CLI".into()) };
+        ensure!(!procs::any_desktop_running(), "Claude Desktop 正在运行，退出后再迁移旧启动器");
+        let restored = retire_launcher(dir)?;
+        let migrated = crate::promptblock::migrate_fast_cli(dir)?;
+        Ok(if restored || migrated { "已迁移旧启动器和 CLI 记录" } else { "沿用现有 CLI" }.into())
+    }
+
+    fn needs_native_repair(status: &FastModeStatus) -> bool {
+        match status.renderer.state {
+            RendererState::Pristine | RendererState::Outdated => true,
+            RendererState::Patched => {
+                matches!(status.wrapper, WrapperState::Deployed | WrapperState::Outdated | WrapperState::Broken)
+                    || status.cli_dir.as_ref().is_some_and(|dir| dir.join(REAL_EXE).is_file())
+            }
+            _ => false,
+        }
+    }
+
+    fn finish_native(after: &FastModeStatus, enabled: bool, result: Result<String>) -> Result<Outcome> {
+        let mut settings = load_settings();
+        let expected = if enabled { RendererState::Patched } else { RendererState::Pristine };
+        let renderer = result.and_then(|message| {
+            ensure!(after.native_fast && after.renderer.state == expected, "原生 Fast 开关回读与请求不一致");
+            Ok(message)
+        });
+        let wrapper = renderer.is_ok().then(|| migrate_native_cli(after.cli_dir.as_deref()));
+        let outcome = Outcome { wrapper, renderer: Some(renderer) };
+        if enabled {
+            record_outcome(&mut settings, after, &outcome);
+        } else {
+            record_uninstall(&mut settings);
+            settings.last_failure = outcome.failure();
+        }
+        save_settings(&settings)?;
+        Ok(outcome)
+    }
+
+    fn change_native(enabled: bool) -> Result<Outcome> {
+        let result = crate::computer_use::set_packed_fast(enabled);
+        finish_native(&status_light(), enabled, result)
+    }
+
+    // 两个入口共用开关，手动取消后不能让托盘守护再次装回。
+    pub(crate) fn native_change<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _guard = change_lock()?;
+        let value = operation()?;
+        let after = status_light();
+        if after.native_fast {
+            match after.renderer.state {
+                RendererState::Patched => {
+                    finish_native(&after, true, Ok("原生 Fast 已安装".into()))?.into_report()?;
+                }
+                RendererState::Pristine if after.settings.installed => {
+                    finish_native(&after, false, Ok("已还原原生 Fast".into()))?.into_report()?;
+                }
+                _ => {}
+            }
+        }
+        Ok(value)
+    }
+
     pub fn install() -> Result<ActionReport> {
+        let _guard = change_lock()?;
         if procs::any_desktop_running() {
             bail!("Claude Desktop 正在运行，请先退出后再安装");
         }
         let cli = current_cli();
         let before = snapshot(cli.as_ref());
+        ensure!(before.supported, "未找到 Claude Desktop，暂不修改内置 CLI");
+        if before.native_fast {
+            return change_native(true)?.into_report();
+        }
         let wrapper = cli
             .as_ref()
             .context("未找到 Desktop 装好的 bundled CLI（Claude-Data 或旧版数据目录下的 claude-code）")
@@ -1608,8 +1779,12 @@ mod imp {
     }
 
     pub fn uninstall() -> Result<ActionReport> {
+        let _guard = change_lock()?;
         if procs::any_desktop_running() {
             bail!("Claude Desktop 正在运行，请先退出后再还原");
+        }
+        if status_light().native_fast {
+            return change_native(false)?.into_report();
         }
         let wrapper = restore_all_cli().map(|n| format!("已还原 {n} 个版本目录的官方 CLI"));
         let status = status_light();
@@ -1630,14 +1805,16 @@ mod imp {
     }
 
     pub fn set_auto(auto: bool) -> Result<FastModeSettings> {
+        let _guard = change_lock()?;
         let mut settings = load_settings();
         settings.auto = auto;
         save_settings(&settings)?;
         Ok(settings)
     }
 
-    /// watch 线程调用：装过且开了自动守护，wrapper 或 renderer 失效就补上
+    /// 自动修复和手动安装使用同一条启动路径。
     pub fn auto_repair() -> RepairOutcome {
+        let Ok(_guard) = change_lock() else { return RepairOutcome::Skipped };
         let mut settings = load_settings();
         if !(settings.installed && settings.auto) {
             return RepairOutcome::Nothing;
@@ -1647,8 +1824,20 @@ mod imp {
         }
         let cli = current_cli();
         let status = snapshot(cli.as_ref());
-        if settings.failed_for.as_deref() == Some(version_key(&status).as_str()) {
+        if !status.supported || settings.failed_for.as_deref() == Some(version_key(&status).as_str()) {
             return RepairOutcome::Nothing;
+        }
+        if status.native_fast {
+            if !needs_native_repair(&status) {
+                return RepairOutcome::Nothing;
+            }
+            if procs::any_desktop_running() {
+                return RepairOutcome::Blocked;
+            }
+            return match change_native(true) {
+                Ok(outcome) => outcome.into_repair(),
+                Err(e) => RepairOutcome::Failed(format!("{e:#}")),
+            };
         }
         let wrapper_target = cli.as_ref().filter(|_| status.wrapper != WrapperState::Deployed);
         let need_renderer = !status.renderer.native
@@ -2223,6 +2412,83 @@ mod imp {
         }
 
         #[test]
+        fn packed_or_updating_desktop_never_needs_a_small_launcher() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            assert!(native_fast_target("19.9903.1.0", root));
+            assert!(!native_fast_target("1.49585.0.0", root));
+            let packed = root.join("app").join(crate::computer_use::assets::PACKED);
+            fs::create_dir_all(packed.parent().unwrap()).unwrap();
+            fs::write(packed, b"packed").unwrap();
+            assert!(native_fast_target("18.35363.2.0", root));
+        }
+
+        #[test]
+        fn native_migration_leaves_the_cli_and_download_markers_in_place() {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let exe = dir.join(CLI_EXE);
+            let real = dir.join(REAL_EXE);
+            for name in [".verified", ".payload"] {
+                fs::write(dir.join(name), b"marker").unwrap();
+            }
+            fs::write(&exe, b"unrecognized program").unwrap();
+            fs::write(&real, official("345")).unwrap();
+            assert!(retire_launcher(dir).is_err());
+            assert_eq!(fs::read(&exe).unwrap(), b"unrecognized program");
+            fs::write(&exe, wrapper_source_hash()).unwrap();
+            assert!(retire_launcher(dir).unwrap());
+            assert!(!retire_launcher(dir).unwrap());
+            assert_eq!(fs::read(&exe).unwrap(), official("345"));
+            assert!(!real.exists());
+            for name in [".verified", ".payload"] {
+                assert_eq!(fs::read(dir.join(name)).unwrap(), b"marker");
+            }
+        }
+
+        #[test]
+        fn native_guardian_checks_the_switch_and_does_not_reinstall_a_wrapper() {
+            let mut status = super::super::shared_tests::status_with(WrapperState::Absent, RendererState::Patched);
+            status.native_fast = true;
+            status.renderer.native = true;
+            assert!(!needs_native_repair(&status));
+            status.wrapper = WrapperState::Deployed;
+            assert!(needs_native_repair(&status));
+            let mut settings = FastModeSettings::default();
+            assert!(record_live_versions(&mut settings, &status));
+            assert!(settings.patched_cli_version.is_none());
+            assert_eq!(settings.patched_desktop_version, status.desktop_version);
+            status.wrapper = WrapperState::Absent;
+            for state in [RendererState::Pristine, RendererState::Outdated] {
+                status.renderer.state = state;
+                assert!(needs_native_repair(&status));
+            }
+            for state in [RendererState::Mismatch, RendererState::Unreadable] {
+                status.renderer.state = state;
+                assert!(!needs_native_repair(&status));
+            }
+        }
+
+        #[test]
+        fn refreshed_cli_is_not_a_damaged_wrapper_or_a_downgrade_target() {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let exe = dir.join(CLI_EXE);
+            let saved = dir.join(REAL_EXE);
+            fs::write(&exe, official("345")).unwrap();
+            fs::copy(&exe, &saved).unwrap();
+            assert_eq!(wrapper_state(dir), WrapperState::Absent);
+            assert!(saved.exists());
+            assert!(remove_wrapper(dir).unwrap());
+            assert!(!saved.exists());
+            fs::write(&saved, official("335")).unwrap();
+            assert_eq!(wrapper_state(dir), WrapperState::Broken);
+            assert!(remove_wrapper(dir).is_err());
+            assert_eq!(fs::read(&exe).unwrap(), official("345"));
+            assert_eq!(fs::read(&saved).unwrap(), official("335"));
+        }
+
+        #[test]
         fn wrapper_source_changes_require_redeployment() {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join(CLI_EXE), b"legacy wrapper").unwrap();
@@ -2528,6 +2794,7 @@ mod imp {
         }
         FastModeStatus {
             supported: true,
+            native_fast: false,
             desktop_version: version,
             msix_path: None,
             cli_version: cli.map(|c| c.version.clone()),
@@ -3286,6 +3553,7 @@ mod imp {
     pub fn status_readonly() -> FastModeStatus {
         FastModeStatus {
             supported: false,
+            native_fast: false,
             desktop_version: None,
             msix_path: None,
             cli_version: None,
@@ -3339,9 +3607,10 @@ mod imp {
 mod shared_tests {
     use super::*;
 
-    fn status_with(wrapper: WrapperState, renderer: RendererState) -> FastModeStatus {
+    pub(super) fn status_with(wrapper: WrapperState, renderer: RendererState) -> FastModeStatus {
         FastModeStatus {
             supported: true,
+            native_fast: false,
             desktop_version: Some("1.46388.4.0".into()),
             msix_path: None,
             cli_version: Some("2.1.260".into()),
@@ -3351,6 +3620,24 @@ mod shared_tests {
             settings: FastModeSettings::default(),
             speed: SpeedStats::default(),
         }
+    }
+
+    #[test]
+    fn speed_is_read_from_reply_usage_once_across_models_and_forks() {
+        let sample = br#"truncated
+{"entrypoint":"claude-desktop-3p","type":"assistant","message":{"id":"1","model":"claude-fable-5-2","usage":{"speed":"standard"}}}
+{"entrypoint":"claude-desktop-3p","type":"assistant","message":{"id":"1","model":"claude-fable-5-2","usage":{"speed":"fast"}}}
+{"entrypoint": "claude-desktop-3p", "type":"assistant","message":{"id":"2","model":"claude-opus-5","usage":{"speed": "standard"}}}
+{"entrypoint":"claude-desktop-3p","type":"assistant","message":{"id":"3","content":{"speed":"fast"}}}
+{"entrypoint":"claude-desktop-3p","type":"user","message":{"usage":{"speed":"fast"}}}
+{"entrypoint":"cli","type":"assistant","message":{"usage":{"speed":"fast"}}}
+{"entrypoint":"claude-desktop-3p","type":"assistant","message":{"usage":{"speed":"other"}}}
+{"entrypoint":"claude-desktop-3p","type":"assistant","message":{"usage":{"speed":"fast"}}"#;
+        let mut stats = SpeedStats::default();
+        let mut seen = std::collections::HashSet::new();
+        count_speeds(sample, &mut stats, &mut seen);
+        count_speeds(sample, &mut stats, &mut seen);
+        assert_eq!((stats.fast, stats.standard), (1, 1));
     }
 
     #[test]
@@ -3480,11 +3767,12 @@ mod shared_tests {
         fs::remove_file(&real).unwrap();
         fs::write(&exe, b"orphan wrapper").unwrap();
         assert!(stage_wrapper_slot(&exe, &real, SlotOccupant::Wrapper).is_err());
-        // Desktop 重下过官方：以新官方为准，旧 real 被覆盖
+        // Desktop 重下后，旧本体可能仍带有提示词补丁。
         fs::write(&real, b"stale real").unwrap();
         fs::write(&exe, b"fresh official").unwrap();
-        stage_wrapper_slot(&exe, &real, SlotOccupant::Official).unwrap();
-        assert_eq!(fs::read(&real).unwrap(), b"fresh official");
+        assert!(stage_wrapper_slot(&exe, &real, SlotOccupant::Official).is_err());
+        assert_eq!(fs::read(&real).unwrap(), b"stale real");
+        assert_eq!(fs::read(&exe).unwrap(), b"fresh official");
     }
 
     #[test]

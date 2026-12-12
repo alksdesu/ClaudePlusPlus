@@ -399,11 +399,10 @@ fn uf_union(uf: &mut [usize], a: usize, b: usize) {
     }
 }
 
-/// 同一逻辑会话的血缘统一判据：文件 X 的首条消息 uuid 出现在文件 Y 里即同组。
 /// rewind/resume 把公共前缀整段复制、沿用自身 sessionId，首条消息 uuid 天然相同（头部即证）；
 /// compact 续接则把 compact_boundary 行写进母文件中部后从它开始复制，boundary 的
 /// 位置无规律，需对候选文件做全文流式搜索——仅 compact 开头的文件触发。
-/// fork 复制源会话当前缀、首条仍带源 sessionId，是独立会话，单独成组不并入源。
+/// fork 不因复制前缀并入源会话，但可以是后续 compact 的母文件。
 fn assign_groups(sessions: &mut [CliSession], probes: &[(Option<String>, bool, Option<String>)]) {
     let mut buckets: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
     for (i, session) in sessions.iter().enumerate() {
@@ -413,10 +412,13 @@ fn assign_groups(sessions: &mut [CliSession], probes: &[(Option<String>, bool, O
         let n = indices.len();
         let mut uf: Vec<usize> = (0..n).collect();
 
-        // 首条消息带的是别的会话的 sessionId = fork 复制了源前缀，独立会话不参与归并
+        // compact_boundary 会原样保留母文件的 sessionId，这种开头不是 fork 的证据。
         let forked: Vec<bool> = indices
             .iter()
-            .map(|&gi| probes[gi].2.as_deref().is_some_and(|sid| sid != sessions[gi].session_id))
+            .map(|&gi| {
+                !probes[gi].1 && probes[gi].2.as_deref()
+                    .is_some_and(|sid| !sid.is_empty() && sid != sessions[gi].session_id)
+            })
             .collect();
 
         let mut by_first: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
@@ -433,32 +435,43 @@ fn assign_groups(sessions: &mut [CliSession], probes: &[(Option<String>, bool, O
             }
         }
 
-        for (local, &gi) in indices.iter().enumerate() {
-            if !probes[gi].1 || forked[local] {
+        // 同一 boundary 只选一个母文件。fork 可能复制了分叉前的 boundary，
+        // 不能把所有包含它的文件连在一起。优先采用经正文核实的原 sessionId。
+        for (&boundary, &local) in &by_first {
+            let gi = indices[local];
+            if !probes[gi].1 {
                 continue;
             }
-            let Some(boundary) = probes[gi].0.as_deref() else { continue };
-            for other in 0..n {
-                if other == local || forked[other] || uf_find(&mut uf, other) == uf_find(&mut uf, local) {
-                    continue;
-                }
-                if bridged(&sessions[indices[other]].jsonl_path, boundary) {
-                    uf_union(&mut uf, local, other);
-                }
+            let contains_boundary = |&other: &usize| {
+                let idx = indices[other];
+                probes[idx].0.as_deref() != Some(boundary)
+                    && bridged(&sessions[idx].jsonl_path, boundary)
+            };
+            let owner = probes[gi].2.as_deref().and_then(|sid| {
+                indices.iter().position(|&idx| sessions[idx].session_id == sid)
+            });
+            let parent = owner.filter(contains_boundary)
+                .or_else(|| (0..n).filter(|&i| !forked[i]).find(contains_boundary))
+                .or_else(|| {
+                    // 若只有 fork 含有该 boundary，缺少归属信息时只接受唯一候选。
+                    let mut forks = (0..n).filter(|&i| forked[i]).filter(contains_boundary);
+                    let first = forks.next()?;
+                    forks.next().is_none().then_some(first)
+                });
+            if let Some(parent) = parent {
+                // 子组指向母组，连续多次 compact 也保留最初的组 id。
+                uf_union(&mut uf, local, parent);
             }
         }
 
         for (local, &gi) in indices.iter().enumerate() {
-            if forked[local] {
-                sessions[gi].group_id = sessions[gi].session_id.clone();
-                continue;
-            }
-            let root = indices[uf_find(&mut uf, local)];
-            let key = probes[root]
-                .0
-                .clone()
-                .unwrap_or_else(|| sessions[root].session_id.clone());
-            sessions[gi].group_id = key;
+            let root = uf_find(&mut uf, local);
+            let idx = indices[root];
+            sessions[gi].group_id = if forked[root] {
+                sessions[idx].session_id.clone()
+            } else {
+                probes[idx].0.clone().unwrap_or_else(|| sessions[idx].session_id.clone())
+            };
         }
     }
 }
@@ -574,6 +587,12 @@ pub fn scan_combos() -> ComboReport {
 
 pub fn scan_all() -> DiscoveryReport {
     let ComboReport { roots, combos } = scan_combos();
+    // Registration flags must use the same directory as the Desktop list.
+    #[cfg(windows)]
+    let code_plan = crate::unify::plan_unify(&combos, PoolKind::Code);
+    #[cfg(windows)]
+    let code_combos: Vec<_> = code_plan.iter().map(|p| &p.canonical).collect();
+    #[cfg(not(windows))]
     let code_combos: Vec<&PoolCombo> = combos.iter().filter(|c| c.pool == PoolKind::Code).collect();
     let registered = registered_cli_ids(&code_combos);
     let cli_sessions = scan_cli_sessions(&registered);
@@ -827,6 +846,60 @@ mod tests {
         assert_ne!(group_of("src"), group_of("forked"));
         assert_eq!(group_of("forked"), "forked");
         assert!(!group_of("src").is_empty());
+    }
+
+    #[test]
+    fn compact_chain_belongs_to_the_fork_even_if_scanned_backwards() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sessions = Vec::new();
+        let mut add = |id, lines: &[String]| {
+            sessions.push(session_stub(id, write_jsonl(dir.path(), id, lines)));
+        };
+        let prefix = msg_line("src", "m1", None, "root");
+        add("last", &[boundary_line("c2", "m3"), msg_line("last", "m4", Some("c2"), "last")]);
+        add("tail", &[
+            boundary_line("c1", "m2"),
+            msg_line("tail", "m3", Some("c1"), "tail"),
+            boundary_line("c2", "m3"),
+        ]);
+        add("fork", &[
+            prefix.clone(),
+            msg_line("fork", "m2", Some("m1"), "fork"),
+            boundary_line("c1", "m2"),
+        ]);
+        add("src", &[prefix]);
+        let probes: Vec<_> = sessions.iter().map(|s| probe_triple(&s.jsonl_path)).collect();
+        assign_groups(&mut sessions, &probes);
+        assert_eq!(sessions[3].group_id, "m1");
+        assert!(sessions[..3].iter().all(|s| s.group_id == "fork"));
+    }
+
+    #[test]
+    fn compact_with_preserved_session_id_or_copied_boundary_keeps_its_parent() {
+        for owner in [None, Some("src")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut boundary: serde_json::Value =
+                serde_json::from_str(&boundary_line("c1", "m1")).unwrap();
+            if let Some(id) = owner {
+                boundary["sessionId"] = serde_json::json!(id);
+            }
+            let prefix = [msg_line("src", "m1", None, "root"), boundary.to_string()];
+            let fork = write_jsonl(dir.path(), "fork", &[
+                prefix[0].clone(), prefix[1].clone(), msg_line("fork", "f1", Some("c1"), "fork"),
+            ]);
+            let tail = write_jsonl(dir.path(), "tail", &[
+                boundary.to_string(), msg_line("tail", "t1", Some("c1"), "tail"),
+            ]);
+            let src = write_jsonl(dir.path(), "src", &prefix);
+            let mut sessions = vec![
+                session_stub("fork", fork), session_stub("tail", tail), session_stub("src", src),
+            ];
+            let probes: Vec<_> = sessions.iter().map(|s| probe_triple(&s.jsonl_path)).collect();
+            assign_groups(&mut sessions, &probes);
+            assert_eq!(sessions[0].group_id, "fork");
+            assert_eq!(sessions[1].group_id, "m1");
+            assert_eq!(sessions[2].group_id, "m1");
+        }
     }
 
     #[test]
