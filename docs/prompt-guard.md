@@ -4,6 +4,8 @@
 
 它只屏蔽这个字段，不代表所有服务端提示词入口都已关闭，也不能改变服务端自己的处理行为。
 
+此独立工具处理保留 JavaScript 源码的 Bun 布局。新版 AOT 构建请使用 Claude++ 的「提示词屏蔽」页，适配范围和验证方式见 [macOS 提示词屏蔽](promptblock-macos.md)。
+
 ## 使用
 
 需要 Python 3.9 或以上及 macOS 自带的 `codesign`。

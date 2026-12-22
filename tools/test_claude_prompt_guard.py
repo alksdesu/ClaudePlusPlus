@@ -9,7 +9,7 @@ ROOT = None
 MARKER = 'CPP_HERON_PROBE_REMOTE_TEXT_7810'
 
 
-def run(binary, label, source, model="claude-opus-5-5", profile=None, resume=None, persist=False, entrypoint="cli", settings=None, extra_env=None):
+def run(binary, label, source, model="claude-opus-5-5", profile=None, resume=None, persist=False, entrypoint="cli", settings=None, extra_env=None, system_patterns=None, remote_key="tengu_heron_brook", remote_value=MARKER):
     import time
     started = time.monotonic()
     requests = []
@@ -29,6 +29,8 @@ def run(binary, label, source, model="claude-opus-5-5", profile=None, resume=Non
             else:
                 system = json.dumps(data.get('system'), ensure_ascii=False)
                 requests.append({'path': self.path, 'markerPresent': MARKER in system, 'haikuGuidance': 'The reasoning effort setting changes how much you think before you act' in system, 'systemChars': len(system), 'model': data.get('model'), 'speed': data.get('speed')})
+                if system_patterns is not None:
+                    requests[-1]['patterns'] = {name: text in system for name, text in system_patterns.items()}
                 body = {'id': 'msg_cpp_probe', 'type': 'message', 'role': 'assistant', 'model': data.get('model', 'claude-opus-5-5'), 'content': [{'type': 'text', 'text': 'OK'}], 'stop_reason': 'end_turn', 'stop_sequence': None, 'usage': {'input_tokens': 1, 'output_tokens': 1}}
             self.send_response(200)
             if data.get('stream'):
@@ -49,9 +51,10 @@ def run(binary, label, source, model="claude-opus-5-5", profile=None, resume=Non
     config.mkdir(exist_ok=True)
     value = json.loads((config / '.claude.json').read_text()) if (config / '.claude.json').exists() else {'hasCompletedOnboarding': True, 'theme': 'dark', 'clientDataCache': {}, 'cachedGrowthBookFeatures': {}}
     for kind in ['clientDataCache', 'cachedGrowthBookFeatures']:
-        value.setdefault(kind, {}).pop('tengu_heron_brook', None)
+        for key in ['tengu_heron_brook', 'tengu_brook_heron']:
+            value.setdefault(kind, {}).pop(key, None)
     if source != 'none':
-        value['clientDataCache' if source == 'client_data' else 'cachedGrowthBookFeatures']['tengu_heron_brook'] = MARKER
+        value['clientDataCache' if source == 'client_data' else 'cachedGrowthBookFeatures'][remote_key] = remote_value
     (config / '.claude.json').write_text(json.dumps(value))
     (config / 'settings.json').write_text('{}')
     env = {k: v for k, v in os.environ.items() if not k.startswith(('ANTHROPIC_', 'CLAUDE_', 'DISABLE_', 'BUN_', 'OTEL_', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'))}

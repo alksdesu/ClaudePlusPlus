@@ -105,9 +105,30 @@ pub fn default_roots() -> Vec<UserDataRoot> {
     roots_at(dirs::data_local_dir().as_deref(), dirs::data_dir().as_deref())
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn bundle_version(bundle: &Path, identifier: &str, executable: &str) -> Option<String> {
+    let path = bundle.join("Contents/Info.plist");
+    if bundle.is_symlink() || bundle.join("Contents").is_symlink() || !fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let value = plist::Value::from_file(path).ok()?;
+    let dict = value.as_dictionary()?;
+    if dict.get("CFBundleIdentifier")?.as_string()? != identifier
+        || dict.get("CFBundleExecutable")?.as_string()? != executable {
+        return None;
+    }
+    let version = dict.get("CFBundleShortVersionString")?.as_string()?;
+    version.split('.').all(|n| n.parse::<u64>().is_ok()).then(|| version.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn cli_bundle_version(bundle: &Path) -> Option<String> {
+    bundle_version(bundle, "com.anthropic.claude-code", "claude")
+}
+
 fn roots_at(local: Option<&Path>, roaming: Option<&Path>) -> Vec<UserDataRoot> {
     let mut roots = Vec::new();
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<(String, Option<PathBuf>)> = Vec::new();
     // Modern Windows Desktop keeps each package family's profile outside AppX virtualization.
     #[cfg(windows)]
     if let Some(local) = local {
@@ -132,7 +153,7 @@ fn roots_at(local: Option<&Path>, roaming: Option<&Path>) -> Vec<UserDataRoot> {
         }) {
             let ant_did = decode_ant_did(&path);
             roots.push(UserDataRoot {
-                label: label.to_string(),
+                label,
                 path,
                 ant_did,
             });

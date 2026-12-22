@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    bun, now_iso, plan_edits, smoke_test, write_edits, Action, InstallStatus, Needle, Status,
+    aot, bun, now_iso, plan_edits, smoke_test, write_edits, Action, InstallStatus, Needle, PlannedEdit, Status,
     MAX_EXE, NEEDLES,
 };
 
@@ -332,13 +332,38 @@ fn profile(version: &str) -> Vec<Needle> {
     needles
 }
 
+struct PatchPlan {
+    version: String,
+    edits: Vec<PlannedEdit>,
+    hits: BTreeMap<String, usize>,
+    source_snapshots: bool,
+}
+
+impl PatchPlan {
+    fn new(bytes: &[u8]) -> Result<Self> {
+        if let Some(build) = aot::identify(bytes) {
+            let (edits, hits) = build.plan(bytes)?;
+            return Ok(Self { version: build.version.into(), edits, hits, source_snapshots: false });
+        }
+        let version = version(bytes)?;
+        let (edits, hits) = plan_edits(bytes, &profile(&version))?;
+        Ok(Self { version, edits, hits, source_snapshots: true })
+    }
+
+    fn validate_snapshots(&self, bytes: &[u8]) -> Result<()> {
+        if self.source_snapshots { bun::validate_snapshots(bytes) } else { Ok(()) }
+    }
+}
+
 fn patched(source: &Path) -> Result<(Vec<u8>, String, BTreeMap<String, usize>)> {
     let mut bytes = contents(source)?;
-    let version = version(&bytes)?;
-    let (edits, hits) = plan_edits(&bytes, &profile(&version))?;
-    write_edits(&mut bytes, &edits, false);
-    bun::refresh_snapshots(&mut bytes)?;
-    Ok((bytes, version, hits))
+    let plan = PatchPlan::new(&bytes)?;
+    plan.validate_snapshots(&bytes)?;
+    write_edits(&mut bytes, &plan.edits, false);
+    if plan.source_snapshots {
+        bun::refresh_snapshots(&mut bytes)?;
+    }
+    Ok((bytes, plan.version, plan.hits))
 }
 
 fn checked_backup(store: &Path, record: &Record) -> Result<PathBuf> {
@@ -386,6 +411,7 @@ fn describe(install: &Installation, store: &Path) -> Result<InstallStatus> {
                 "CLI 应用已被外部修改"
             );
             status.state = "patched";
+            return Ok(status);
         } else if current == record.original {
             status.state = "pristine";
             status.applied_at = None;
@@ -394,7 +420,8 @@ fn describe(install: &Installation, store: &Path) -> Result<InstallStatus> {
             status.applied_at = None;
             status.note = Some("文件已有变化，旧备份仍保留；应用前会重新验证".into());
         }
-        return Ok(status);
+        status.cli_version = None;
+        status.segment_hits.clear();
     }
     let old = legacy(&install.binary, &current)?;
     let source = match &old {
@@ -402,14 +429,25 @@ fn describe(install: &Installation, store: &Path) -> Result<InstallStatus> {
         None => install.binary.clone(),
     };
     let bytes = contents(&source)?;
-    status.cli_version = Some(version(&bytes)?);
-    let validation = plan_edits(
-        &bytes,
-        &profile(status.cli_version.as_deref().unwrap_or_default()),
-    ).and_then(|(_, hits)| {
-        status.segment_hits = hits;
-        bun::validate_snapshots(&bytes)
-    });
+    let plan = match PatchPlan::new(&bytes) {
+        Ok(plan) => plan,
+        Err(error) => {
+            let source_version = version(&bytes).ok();
+            let bundle_version = source_version.is_none();
+            status.cli_version = source_version
+                .or_else(|| crate::discovery::cli_bundle_version(&unit(&source)));
+            status.state = "unsupported";
+            status.note = Some(if bundle_version && status.cli_version.is_some() {
+                format!("已从应用包识别版本，但当前构建未通过补丁校验：{error:#}，保留原样")
+            } else {
+                format!("{error:#}")
+            });
+            return Ok(status);
+        }
+    };
+    status.cli_version = Some(plan.version.clone());
+    status.segment_hits = plan.hits.clone();
+    let validation = plan.validate_snapshots(&bytes);
     match validation {
         Ok(()) => {
             if old.is_some() {
@@ -651,6 +689,16 @@ mod tests {
             binary: target.clone(),
         };
         let store = dir.path().join("store");
+        let status = describe(&installation, &store).unwrap();
+        assert_eq!(status.state, "pristine");
+        assert!(status.cli_version.is_some());
+        let mut unrecognized = contents(&source).unwrap();
+        if aot::identify(&unrecognized).is_some() {
+            *unrecognized.last_mut().unwrap() ^= 1;
+            assert!(aot::identify(&unrecognized).is_none());
+            assert!(PatchPlan::new(&unrecognized).is_err());
+        }
+        drop(unrecognized);
         install_at(&installation, &store).unwrap();
         assert_eq!(describe(&installation, &store).unwrap().state, "patched");
         assert_eq!(
@@ -670,6 +718,7 @@ mod tests {
         }
         restore_at(&installation, &store).unwrap();
         assert_eq!(hash(&target).unwrap(), before);
+        assert_eq!(hash(&source).unwrap(), before);
         verify(&target_unit).unwrap();
     }
 
@@ -693,6 +742,33 @@ mod tests {
         assert_eq!(status.state, "unsupported");
         assert_eq!(status.segment_hits.len(), 9);
         assert!(status.note.unwrap().contains("Bun"));
+    }
+
+    #[test]
+    fn updated_cli_is_checked_before_offering_another_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        let mut bytes = vec![0xcf, 0xfa, 0xed, 0xfe];
+        bytes.extend_from_slice(b"// Version: 2.9.999\n");
+        bytes.resize(1024 * 1024 + 1, b' ');
+        fs::write(&binary, bytes).unwrap();
+        let store = dir.path().join("records");
+        fs::create_dir(&store).unwrap();
+        save(&store, &Record {
+            schema: 1, binary: binary.clone(), backup: store.join("backup"),
+            original: "original".into(), modified: "modified".into(),
+            previous: "previous".into(), original_unit: "original".into(),
+            modified_unit: "modified".into(), phase: "installed".into(),
+            version: "2.1.335".into(), applied_at: now_iso(),
+            hits: BTreeMap::from([("security_policy".into(), 2)]),
+        }).unwrap();
+        let installation = Installation { id: "fixture".into(), kind: "fixture".into(), binary };
+        let status = describe(&installation, &store).unwrap();
+        assert_eq!(status.state, "unsupported");
+        assert_eq!(status.cli_version.as_deref(), Some("2.9.999"));
+        assert!(status.segment_hits.is_empty());
+        assert!(status.applied_at.is_none());
+        assert!(status.note.unwrap().contains("没有命中"));
     }
 
     #[test]

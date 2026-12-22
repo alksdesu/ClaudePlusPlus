@@ -30,6 +30,8 @@ use serde::Deserialize;
 mod macos;
 #[cfg(target_os = "macos")]
 mod bun;
+#[cfg(target_os = "macos")]
+mod aot;
 
 const MAX_EXE: u64 = 512 * 1024 * 1024;
 // 官方 CLI 300+ MB，wrapper 几 KB：以 1 MB 分界认出官方本体

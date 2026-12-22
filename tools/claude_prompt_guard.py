@@ -29,14 +29,14 @@ SNAPSHOT_READER = re.compile(
 )
 TRAILER = b'\n---- Bun! ----\n'
 GETTER = re.compile(
-    rb'function (\w+)\(\)\{let (\w+)=(\w+)\(\)\?\.tengu_heron_brook;'
+    rb'function ([\w$]+)\(\)\{let ([\w$]+)=([\w$]+)\(\)\?\.tengu_heron_brook;'
     rb'if\(typeof \2==="string"&&\2\.trim\(\)!==""\)'
     rb'return\{value:\2\.trim\(\),fromClientData:!0\};'
-    rb'let (\w+)=(\w+)\("tengu_heron_brook",""\);'
+    rb'let ([\w$]+)=([\w$]+)\("tengu_heron_brook",""\);'
     rb'if\(\4\.trim\(\)!==""\)return\{value:\4\.trim\(\),fromClientData:!1\};return null\}'
 )
 SECTION = re.compile(
-    rb'\w+\("heron_brook",\(\)=>\w+\((?:\w+\(\))?\)\?\?\w+\(\w+,\w+\)\)'
+    rb'[\w$]+\("heron_brook",\(\)=>[\w$]+\((?:[\w$]+\(\))?\)\?\?[\w$]+\([\w$]+,[\w$]+\)\)'
 )
 STATE_ROOT = Path.home() / 'Library/Application Support/com.claudeplusplus.manager/prompt-guard'
 
@@ -189,7 +189,7 @@ def patch_file(path):
         require(len(GETTER.findall(source)) == 1, '提示词结构不唯一')
         legacy_cache = SECTION.findall(source)
         if legacy_cache:
-            require(len(legacy_cache) == 1 and re.search(rb'if\(!\w+\.cacheBreak&&', source), '未确认提示词缓存读取条件')
+            require(len(legacy_cache) == 1 and re.search(rb'if\(![\w$]+\.cacheBreak&&', source), '未确认提示词缓存读取条件')
         else:
             require(source.count(b'"heron_brook",()=>{let ') == 1 and b'cacheBreak' not in source, 'heron 注册结构未适配')
         arena = info['base'] + info['graph']

@@ -109,7 +109,7 @@ export function renderPromptBlock(state: AppState): string {
       <div class="eyebrow">边界</div>
       <div class="card"><div class="card-meta">
         <span>各版本包含的提示词不同，以安装卡片识别出的项目为准。</span>
-        ${status.platform === "macos" ? "<span>macOS 会备份完整 CLI 应用并重新签名。重新启动会话后生效，旧提示词快照会重新生成。</span>" : ""}
+        ${status.platform === "macos" ? "<span>macOS 会备份完整 CLI 应用并重新签名。重新启动会话后生效，旧提示词快照会重新生成。CLI 2.1.345 / 2.1.354 每次恢复会话都会重建提示词快照，聊天消息保留。</span>" : ""}
         <span>finishing_work、willow_tern 等行为引导段和重试、续写等管线消息不动。</span>
         <span>CLI 或 Desktop 更新后补丁随旧文件消失，回这页重新应用即可。</span>
       </div></div>
