@@ -52,6 +52,22 @@ function isUserProbe(message) {
     message.content.some(block => block.type === 'text' && block.text === marker));
 }
 
+function replyToProbe(res) {
+  // Newer CLIs retry a 400 without optional features, including Fast.
+  const usage = { input_tokens: 1, output_tokens: 0 };
+  const message = { id: 'msg_offline', type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage };
+  res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+  for (const event of [
+    { type: 'message_start', message },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } },
+    { type: 'message_stop' },
+  ]) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+  res.end();
+}
+
 function offlineGateway() {
   const speeds = [];
   let blocked = 0;
@@ -74,6 +90,7 @@ function offlineGateway() {
         // Background requests can quote the probe without being the user turn.
         if (message.model === model && Array.isArray(message.messages) && message.messages.some(isUserProbe)) {
           speeds.push(message.speed === 'fast' ? 'fast' : message.speed == null || message.speed === 'standard' ? 'standard' : 'unknown');
+          return replyToProbe(res);
         }
       } catch {
         speeds.push('invalid');

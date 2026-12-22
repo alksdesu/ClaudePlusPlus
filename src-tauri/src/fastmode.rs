@@ -1,4 +1,4 @@
-//! Windows 打包版使用原生 Fast 开关。旧版 Windows 和 macOS 仍通过 wrapper 启动 CLI。
+//! 支持原生 Fast 的 Desktop 直接启动内置 CLI，旧版沿用 wrapper。
 
 // Windows / macOS 之外只有 stub，共享的 wrapper 与统计逻辑在那里用不到
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
@@ -257,7 +257,9 @@ fn cli_roots() -> Vec<PathBuf> {
 }
 
 pub(crate) fn current_cli() -> Option<CliInstall> {
-    cli_roots().iter().filter_map(|root| latest_cli(root))
+    cli_roots().iter()
+        .filter(|root| !cfg!(target_os = "macos") || root.parent().and_then(Path::file_name).is_some_and(|name| name == "Claude-3p"))
+        .filter_map(|root| latest_cli(root))
         .reduce(|best, next| if parse_version(&next.version) > parse_version(&best.version) { next } else { best })
 }
 
@@ -2599,7 +2601,7 @@ mod imp {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use anyhow::{bail, Context, Result};
+    use anyhow::{bail, ensure, Context, Result};
 
     use super::*;
     use crate::procs;
@@ -2706,13 +2708,89 @@ mod imp {
         Ok(())
     }
 
-    /// Info.plist 是 XML，取 CFBundleShortVersionString 不值得引 plist 依赖
     fn desktop_version() -> Option<String> {
-        let text = fs::read_to_string(Path::new(DESKTOP_APP).join("Contents").join("Info.plist")).ok()?;
-        let after_key = &text[text.find("<key>CFBundleShortVersionString</key>")?..];
-        let start = after_key.find("<string>")? + "<string>".len();
-        let end = after_key[start..].find("</string>")?;
-        Some(after_key[start..start + end].trim().to_string())
+        crate::discovery::bundle_version(Path::new(DESKTOP_APP), "com.anthropic.claudefordesktop", "Claude")
+    }
+
+    #[derive(Clone)]
+    struct CliCandidate {
+        cli: CliInstall,
+        last_used: Option<SystemTime>,
+        published: Option<SystemTime>,
+        fixed: bool,
+    }
+
+    fn published_at(path: &Path) -> Option<SystemTime> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        meta.is_file().then(|| meta.modified().ok()).flatten()
+    }
+
+    fn has_wrapper(dir: &Path) -> bool {
+        matches!(wrapper_state(dir), WrapperState::Deployed | WrapperState::Broken | WrapperState::Outdated)
+    }
+
+    fn cli_candidates(roots: impl Iterator<Item = PathBuf>) -> Vec<CliCandidate> {
+        let mut found = Vec::new();
+        for root in roots {
+            let last_used = fs::metadata(crate::discovery::profile_log(&root)).and_then(|m| m.modified()).ok();
+            for version in fs::read_dir(root.join("claude-code")).into_iter().flatten().flatten() {
+                if !version.file_type().is_ok_and(|m| m.is_dir()) { continue; }
+                let name = version.file_name().to_string_lossy().into_owned();
+                if parse_version(&name).is_none() { continue; }
+                let version_dir = version.path();
+                for dir in std::iter::once(version_dir.clone()).chain(build_dirs(&version_dir)) {
+                    let published = published_at(&dir.join(VERIFIED_MARKER));
+                    if published.is_some() || has_wrapper(&dir) {
+                        found.push(CliCandidate {
+                            cli: CliInstall { version: name.clone(), version_dir: version_dir.clone(), exe_dir: dir },
+                            last_used, published, fixed: false,
+                        });
+                    }
+                }
+            }
+            for slot in fs::read_dir(root.join("claude-code-fixed")).into_iter().flatten().flatten() {
+                if !slot.file_type().is_ok_and(|m| m.is_dir()) { continue; }
+                let dir = slot.path();
+                let Some(published) = published_at(&dir.with_extension("checked")) else { continue; };
+                let version = crate::discovery::cli_bundle_version(&dir.join(CLI_BUNDLE))
+                    .or_else(|| crate::discovery::cli_bundle_version(&dir.join(REAL_BUNDLE)));
+                if let Some(version) = version {
+                    found.push(CliCandidate {
+                        cli: CliInstall { version, version_dir: dir.clone(), exe_dir: dir },
+                        last_used, published: Some(published), fixed: true,
+                    });
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        found.retain_mut(|item| {
+            let Ok(dir) = item.cli.exe_dir.canonicalize() else { return false };
+            if !seen.insert(dir.clone()) { return false; }
+            item.cli.exe_dir = dir;
+            if let Ok(version_dir) = item.cli.version_dir.canonicalize() {
+                item.cli.version_dir = version_dir;
+            }
+            true
+        });
+        found.sort_by(|a, b| a.cli.exe_dir.cmp(&b.cli.exe_dir));
+        found
+    }
+
+    fn all_cli_candidates() -> Vec<CliCandidate> {
+        cli_candidates(crate::discovery::default_roots().into_iter().map(|root| root.path))
+    }
+
+    fn displayed_cli(candidates: &[CliCandidate]) -> Option<&CliInstall> {
+        candidates.iter().filter(|item| item.published.is_some()).max_by_key(|item| {
+            (item.last_used, item.fixed, if item.fixed { None } else { parse_version(&item.cli.version) }, item.published)
+        }).map(|item| &item.cli)
+    }
+
+    fn display_native_cli(status: &mut FastModeStatus, candidates: &[CliCandidate]) {
+        let cli = displayed_cli(candidates);
+        status.cli_version = cli.map(|c| c.version.clone());
+        status.cli_dir = cli.map(|c| c.exe_dir.clone());
+        status.wrapper = cli.map(|c| wrapper_state(&c.exe_dir)).unwrap_or(WrapperState::NoCli);
     }
 
     /// 官方本体连整个 bundle 一起挪进 claude-real.app：签名认的是 Contents/MacOS/<主程序>
@@ -2772,15 +2850,124 @@ mod imp {
         Ok(true)
     }
 
+    fn check_shell(shell: &Path, original: &Path) -> Result<()> {
+        for bundle in [shell, original] {
+            for path in [bundle.to_path_buf(), bundle.join("Contents"), bundle_bin_dir(bundle)] {
+                ensure!(path.symlink_metadata()?.is_dir(), "CLI 目录异常，拒绝迁移");
+            }
+        }
+        let bin = bundle_bin_dir(shell);
+        let link = fs::read_link(bin.join(WRAPPER_NAME)).context("无法确认旧启动器")?;
+        ensure!(link == std::env::current_exe()? ||
+            link == Path::new("/Applications/Claude++.app/Contents/MacOS/claude-plus-plus"),
+            "启动器指向其他应用，已保留原文件");
+        ensure!(fs::read_link(bin.join(REAL_NAME))? == Path::new(REAL_LINK), "旧启动器的 CLI 链接异常");
+        let plist = shell.join("Contents/Info.plist");
+        ensure!(plist.symlink_metadata()?.is_file()
+            && fs::read(plist)? == fs::read(original.join("Contents/Info.plist"))?,
+            "启动器与 CLI 版本不一致");
+        for (dir, count) in [(shell.to_path_buf(), 1), (shell.join("Contents"), 2), (bin, 2)] {
+            ensure!(fs::read_dir(dir)?.count() == count, "旧启动器含有其他文件，已停止迁移");
+        }
+        Ok(())
+    }
+
+    fn retire_wrappers<T>(
+        dirs: &[PathBuf], store: &Path, operation: impl FnOnce() -> Result<T>,
+    ) -> Result<(T, Vec<String>)> {
+        let mut moves = Vec::new();
+        let mut shells = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for dir in dirs {
+            ensure!(seen.insert(dir.canonicalize()?), "CLI 迁移目录重复");
+            let shell = dir.join(CLI_BUNDLE);
+            let original = dir.join(REAL_BUNDLE);
+            ensure!(legacy_stash(dir).is_none(), "旧版单文件启动器需要先还原，已保留原文件");
+            if !original.try_exists()? && !original.is_symlink() {
+                ensure!(!shell.is_symlink() && bundle_holds_official(&shell), "内置 CLI 不完整，拒绝迁移");
+                continue;
+            }
+            if bundle_holds_official(&shell) {
+                check_shell(&original, &shell)?;
+            } else {
+                check_shell(&shell, &original)?;
+                ensure!(bundle_holds_official(&original), "旧启动器缺少 CLI 本体");
+                moves.push((real_bundle_bin(dir), cli_bin_dir(dir).join(WRAPPER_NAME)));
+            }
+            shells.push((original, shell));
+        }
+        let (value, mut warnings) = crate::promptblock::with_cli_relocations(store, &moves, operation)?;
+        for (old, current) in shells {
+            if let Err(error) = check_shell(&old, &current).and_then(|_| fs::remove_dir_all(&old).map_err(Into::into)) {
+                warnings.push(format!("迁移已完成，旧启动器 {} 未清理：{error:#}", old.display()));
+            }
+        }
+        Ok((value, warnings))
+    }
+
+    #[cfg(test)]
+    fn retire_wrapper<T>(dir: &Path, store: &Path, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        let (value, warnings) = retire_wrappers(&[dir.to_path_buf()], store, operation)?;
+        ensure!(warnings.is_empty(), "{}", warnings.join("；"));
+        Ok(value)
+    }
+
+    fn migration_dirs(candidates: &[CliCandidate]) -> Vec<PathBuf> {
+        candidates.iter().filter(|item| has_wrapper(&item.cli.exe_dir))
+            .map(|item| item.cli.exe_dir.clone()).collect()
+    }
+
+    fn needs_native_repair(state: RendererState, candidates: &[CliCandidate]) -> bool {
+        matches!(state, RendererState::Pristine | RendererState::Outdated)
+            || state == RendererState::Patched && !migration_dirs(candidates).is_empty()
+    }
+
+    fn migration_message(message: String, warnings: Vec<String>) -> String {
+        if warnings.is_empty() { message } else { format!("{message}；{}", warnings.join("；")) }
+    }
+
+    pub(crate) fn with_direct_cli(operation: impl FnOnce() -> Result<String>) -> Result<String> {
+        ensure!(!procs::any_desktop_running(), "退出 Claude Desktop 后再迁移 Fast");
+        let dirs = migration_dirs(&all_cli_candidates());
+        let (message, warnings) = retire_wrappers(&dirs, &crate::promptblock::macos_store(), operation)?;
+        Ok(migration_message(message, warnings))
+    }
+
+    pub(crate) fn native_change(
+        version: &str, enabled: bool, operation: impl FnOnce() -> Result<String>,
+    ) -> Result<String> {
+        let value = with_direct_cli(operation)?;
+        let mut settings = load_settings();
+        record_uninstall(&mut settings);
+        if enabled {
+            settings.installed = true;
+            settings.patched_desktop_version = Some(version.into());
+            settings.last_repair = Some(now_iso());
+        }
+        save_settings(&settings)?;
+        Ok(value)
+    }
+
     fn snapshot(cli: Option<&CliInstall>) -> FastModeStatus {
         let version = desktop_version();
+        let native_fast = version.as_deref().is_some_and(crate::computer_use::native_fast_target);
         let mut renderer = RendererInfo {
             native: true,
             file: None,
             state: RendererState::Unsupported,
             missing_anchors: Vec::new(),
         };
-        if let Some(version) = version.as_deref().filter(|v| *v != "3.1623.1") {
+        if native_fast {
+            renderer.state = match crate::computer_use::packed_fast_state(Path::new(DESKTOP_APP)) {
+                Ok(Some(true)) => RendererState::Patched,
+                Ok(Some(false)) => RendererState::Outdated,
+                Ok(None) => RendererState::Pristine,
+                Err(error) => {
+                    renderer.missing_anchors.push(error.to_string());
+                    RendererState::Mismatch
+                }
+            };
+        } else if let Some(version) = version.as_deref().filter(|v| *v != "3.1623.1") {
             match crate::computer_use::fast_status::installed(Path::new(DESKTOP_APP), version) {
                 Ok(true) => renderer.state = RendererState::Patched,
                 Ok(false) => renderer.state = RendererState::Pristine,
@@ -2794,7 +2981,7 @@ mod imp {
         }
         FastModeStatus {
             supported: true,
-            native_fast: false,
+            native_fast,
             desktop_version: version,
             msix_path: None,
             cli_version: cli.map(|c| c.version.clone()),
@@ -2807,7 +2994,11 @@ mod imp {
     }
 
     fn status_light() -> FastModeStatus {
-        snapshot(current_cli().as_ref())
+        let mut status = snapshot(current_cli().as_ref());
+        if status.native_fast {
+            display_native_cli(&mut status, &all_cli_candidates());
+        }
+        status
     }
 
     /// Inspect live state without adopting installations or writing settings.
@@ -2821,10 +3012,16 @@ mod imp {
         finish_status(status_readonly(), Some(&settings_path()))
     }
 
-    pub fn install() -> Result<ActionReport> {
+    pub fn change_with_identity(enabled: bool, identity: Option<&str>) -> Result<ActionReport> {
         if procs::any_desktop_running() {
-            bail!("Claude Desktop 正在运行，请先退出后再安装");
+            bail!("Claude Desktop 正在运行，请先退出后再操作");
         }
+        let version = desktop_version().context("未找到 Claude Desktop")?;
+        if crate::computer_use::native_fast_target(&version) {
+            let renderer = crate::computer_use::set_packed_fast(enabled, identity)?;
+            return Ok(ActionReport { wrapper: String::new(), renderer });
+        }
+        if !enabled { return uninstall_legacy(); }
         let wrapper = current_cli()
             .context("未找到 Desktop 装好的 bundled CLI（Claude-3p/claude-code）")
             .and_then(|cli| deploy_cli(&cli));
@@ -2836,12 +3033,16 @@ mod imp {
         Ok(ActionReport { renderer: RENDERER_NOTE.to_string(), ..report })
     }
 
+    pub fn install() -> Result<ActionReport> {
+        change_with_identity(true, None)
+    }
+
     pub fn uninstall() -> Result<ActionReport> {
-        if procs::any_desktop_running() {
-            bail!("Claude Desktop 正在运行，请先退出后再还原");
-        }
+        change_with_identity(false, None)
+    }
+
+    fn uninstall_legacy() -> Result<ActionReport> {
         let restored = restore_all_cli();
-        // 部分失败也停掉守护：否则它会把刚还原的 wrapper 又装回去
         let mut settings = load_settings();
         record_uninstall(&mut settings);
         save_settings(&settings)?;
@@ -2868,10 +3069,32 @@ mod imp {
             return RepairOutcome::Skipped;
         }
         let cli = current_cli();
-        let status = snapshot(cli.as_ref());
+        let mut status = snapshot(cli.as_ref());
+        let candidates = if status.native_fast { all_cli_candidates() } else { Vec::new() };
+        if status.native_fast { display_native_cli(&mut status, &candidates); }
         if settings.failed_for.as_deref() == Some(version_key(&status).as_str()) {
             return RepairOutcome::Nothing;
         }
+        if status.native_fast {
+            if !needs_native_repair(status.renderer.state, &candidates) {
+                return RepairOutcome::Nothing;
+            }
+            let update = crate::computer_use::updates::status();
+            if update.error.is_some() || update.enabled && update.phase != crate::computer_use::updates::Phase::Watching {
+                return RepairOutcome::Nothing;
+            }
+            if procs::any_desktop_running() { return RepairOutcome::Blocked; }
+            return match crate::computer_use::set_packed_fast(true, None) {
+                Ok(message) => RepairOutcome::Repaired(message),
+                Err(error) => {
+                    settings.failed_for = Some(version_key(&status));
+                    settings.last_failure = Some(format!("{error:#}"));
+                    let _ = save_settings(&settings);
+                    RepairOutcome::Failed(format!("{error:#}"))
+                }
+            };
+        }
+        if status.desktop_version.is_none() { return RepairOutcome::Nothing; }
         let Some(cli) = cli.filter(|_| status.wrapper != WrapperState::Deployed) else {
             return RepairOutcome::Nothing;
         };
@@ -3243,6 +3466,104 @@ mod imp {
             ));
         }
 
+        fn mock_cli(dir: &Path, version: &str, published: bool) {
+            let bundle = dir.join(CLI_BUNDLE);
+            fs::create_dir_all(bundle_bin_dir(&bundle)).unwrap();
+            fs::write(bundle_bin_dir(&bundle).join(WRAPPER_NAME), "binary").unwrap();
+            let mut info = plist::Dictionary::new();
+            info.insert("CFBundleExecutable".into(), "claude".into());
+            info.insert("CFBundleShortVersionString".into(), version.into());
+            info.insert("CFBundleIdentifier".into(), "com.anthropic.claude-code".into());
+            plist::Value::Dictionary(info).to_file_binary(bundle.join("Contents/Info.plist")).unwrap();
+            if published { fs::write(dir.join(VERIFIED_MARKER), "published").unwrap(); }
+        }
+
+        fn native_status_fixture() -> FastModeStatus {
+            FastModeStatus {
+                supported: true, native_fast: true, desktop_version: Some("19.39161.7".into()),
+                msix_path: None, cli_version: None, cli_dir: None, wrapper: WrapperState::NoCli,
+                renderer: RendererInfo { native: true, file: None, state: RendererState::Patched, missing_anchors: vec![] },
+                settings: FastModeSettings::default(), speed: SpeedStats::default(),
+            }
+        }
+
+        #[test]
+        fn native_status_and_migration_cover_both_profiles_without_mixing_slots() {
+            let dir = tempfile::tempdir().unwrap();
+            let profiles = dir.path().canonicalize().unwrap().join("Library/Application Support");
+            let old = profiles.join("Claude-3p");
+            let current = profiles.join("Claude");
+            let older = old.join("claude-code/2.1.335");
+            let latest = old.join("claude-code/2.1.345/123456789abc");
+            let active = current.join("claude-code/2.1.354/abcdef123456");
+            for (slot, version) in [(&older, "2.1.335"), (&latest, "2.1.345"), (&active, "2.1.354")] {
+                mock_cli(slot, version, true);
+            }
+            deploy_wrapper(&older).unwrap();
+            let log = crate::discovery::profile_log(&current);
+            fs::create_dir_all(log.parent().unwrap()).unwrap();
+            fs::write(log, "active").unwrap();
+            let candidates = || cli_candidates([old.clone(), current.clone(), current.clone()].into_iter());
+            let mut status = native_status_fixture();
+            display_native_cli(&mut status, &candidates());
+            assert_eq!(status.cli_version.as_deref(), Some("2.1.354"));
+            assert_eq!(status.cli_dir, Some(active.clone()));
+            assert_eq!(status.wrapper, WrapperState::Absent);
+            assert_eq!(migration_dirs(&candidates()), vec![older.clone()]);
+            assert!(needs_native_repair(RendererState::Patched, &candidates()));
+            assert!(!needs_native_repair(RendererState::Mismatch, &candidates()));
+            deploy_wrapper(&active).unwrap();
+            display_native_cli(&mut status, &candidates());
+            assert_eq!(status.cli_dir, Some(active.clone()));
+            assert_eq!(status.wrapper, WrapperState::Deployed);
+            let pending = migration_dirs(&candidates());
+            assert_eq!(pending.len(), 2);
+            assert!(pending.contains(&older) && pending.contains(&active));
+            fs::remove_file(older.join(VERIFIED_MARKER)).unwrap();
+            assert!(migration_dirs(&candidates()).contains(&older));
+        }
+
+        #[test]
+        fn fixed_slots_require_publication_and_keep_their_own_wrapper_state() {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = dir.path().canonicalize().unwrap().join("Claude");
+            let versioned = profile.join("claude-code/2.1.345");
+            let slot = profile.join("claude-code-fixed/a");
+            mock_cli(&versioned, "2.1.345", true);
+            mock_cli(&slot, "2.1.354", false);
+            deploy_wrapper(&slot).unwrap();
+            let candidates = || cli_candidates([profile.clone()].into_iter());
+            assert_eq!(displayed_cli(&candidates()).unwrap().exe_dir, versioned);
+            assert!(migration_dirs(&candidates()).is_empty());
+            fs::write(slot.with_extension("checked"), "published").unwrap();
+            assert_eq!(displayed_cli(&candidates()).unwrap().exe_dir, slot);
+            assert_eq!(migration_dirs(&candidates()), vec![slot.clone()]);
+            let mut status = native_status_fixture();
+            display_native_cli(&mut status, &candidates());
+            assert_eq!(status.wrapper, WrapperState::Deployed);
+            fs::remove_file(slot.with_extension("checked")).unwrap();
+            std::os::unix::fs::symlink(versioned.join(VERIFIED_MARKER), slot.with_extension("checked")).unwrap();
+            assert!(migration_dirs(&candidates()).is_empty());
+        }
+
+        #[test]
+        fn profile_aliases_keep_canonical_slots_without_deduplicating_executables() {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = dir.path().canonicalize().unwrap().join("Claude");
+            let alias = dir.path().join("alias");
+            let first = profile.join("claude-code/2.1.345");
+            let second = profile.join("claude-code/2.1.354");
+            for slot in [&first, &second] {
+                mock_cli(slot, "2.1.354", true);
+                deploy_wrapper(slot).unwrap();
+            }
+            std::os::unix::fs::symlink(&profile, &alias).unwrap();
+            let candidates = cli_candidates([alias, profile].into_iter());
+            let pending = migration_dirs(&candidates);
+            assert_eq!(pending, vec![first, second]);
+            assert_eq!(pending.len(), 2);
+        }
+
         #[test]
         fn wrapper_command_only_removes_the_desktop_fast_default() {
             let args = vec!["--settings".into(), FAST_ONLY.into()];
@@ -3318,6 +3639,106 @@ mod imp {
                     assert!(changes.is_empty());
                 }
                 assert!(!changes.contains_key(std::ffi::OsStr::new("ANTHROPIC_AUTH_TOKEN")));
+            }
+        }
+
+        #[test]
+        fn native_migration_rejects_foreign_links_and_extra_files() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = dir.path().join("store");
+            let shell = dir.path().join(CLI_BUNDLE);
+            let original = dir.path().join(REAL_BUNDLE);
+            let bin = cli_bin_dir(dir.path());
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(bin.join(WRAPPER_NAME), "cli").unwrap();
+            fs::write(shell.join("Contents/Info.plist"), "info").unwrap();
+            deploy_wrapper(dir.path()).unwrap();
+            check_shell(&shell, &original).unwrap();
+            let other = bin.join("other");
+            fs::write(&other, "keep").unwrap();
+            assert!(retire_wrapper(dir.path(), &store, || Ok(())).is_err());
+            assert_eq!(fs::read(&other).unwrap(), b"keep");
+            fs::remove_file(other).unwrap();
+            let exe = bin.join(WRAPPER_NAME);
+            fs::remove_file(&exe).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", &exe).unwrap();
+            assert!(retire_wrapper(dir.path(), &store, || Ok(())).is_err());
+            assert_eq!(fs::read(real_bundle_bin(dir.path())).unwrap(), b"cli");
+        }
+
+        #[test]
+        fn batch_preflight_keeps_every_slot_when_a_later_wrapper_is_foreign() {
+            let dir = tempfile::tempdir().unwrap();
+            let first = dir.path().join("Claude-3p/claude-code/2.1.335");
+            let second = dir.path().join("Claude/claude-code/2.1.354");
+            for slot in [&first, &second] {
+                mock_cli(slot, "2.1.354", true);
+                deploy_wrapper(slot).unwrap();
+            }
+            let link = cli_bin_dir(&second).join(WRAPPER_NAME);
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/true", &link).unwrap();
+            let mut called = false;
+            assert!(retire_wrappers(&[first.clone(), second.clone()], &dir.path().join("store"), || {
+                called = true;
+                Ok(())
+            }).is_err());
+            assert!(!called);
+            assert_eq!(wrapper_state(&first), WrapperState::Deployed);
+            assert_eq!(fs::read(real_bundle_bin(&first)).unwrap(), b"binary");
+            assert_eq!(fs::read_link(link).unwrap(), Path::new("/usr/bin/true"));
+            assert_eq!(fs::read(real_bundle_bin(&second)).unwrap(), b"binary");
+        }
+
+        #[test]
+        #[ignore = "需要官方签名的 macOS CLI 应用"]
+        fn native_migration_retires_only_the_launcher_and_preserves_verified_payload() {
+            let fixture = PathBuf::from(std::env::var_os("CPP_MACOS_CLI_APP").unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let roots = [dir.path().join("Claude-3p/claude-code/2.1.335"), dir.path().join("Claude/claude-code/2.1.354")];
+            let store = dir.path().join("store");
+            let mut fingerprints = Vec::new();
+            for root in &roots {
+                let app = root.join(CLI_BUNDLE);
+                assert!(Command::new("ditto").arg(&fixture).arg(&app).status().unwrap().success());
+                fingerprints.push(crate::computer_use::fingerprint_bundle(&app).unwrap());
+                fs::write(root.join(VERIFIED_MARKER), "verified").unwrap();
+                fs::write(root.join(".payload"), "payload").unwrap();
+                deploy_wrapper(root).unwrap();
+            }
+            let mut calls = 0;
+            let failed = retire_wrappers(&roots, &store, || -> Result<()> {
+                calls += 1;
+                ensure!(roots.iter().all(|root| bundle_holds_official(&root.join(CLI_BUNDLE))), "未切换到内置 CLI");
+                bail!("模拟更新失败")
+            });
+            assert_eq!(failed.unwrap_err().to_string(), "模拟更新失败");
+            assert_eq!(calls, 1);
+            for root in &roots { assert_eq!(wrapper_state(root), WrapperState::Deployed); }
+            let keep = roots[0].join(REAL_BUNDLE).join("keep");
+            let (_, warnings) = retire_wrappers(&roots, &store, || {
+                calls += 1;
+                fs::write(&keep, "external")?;
+                Ok(())
+            }).unwrap();
+            assert_eq!(calls, 2);
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(fs::read(&keep).unwrap(), b"external");
+            assert!(!roots[1].join(REAL_BUNDLE).exists());
+            for (root, initial) in roots.iter().zip(&fingerprints) {
+                assert_eq!(&crate::computer_use::fingerprint_bundle(&root.join(CLI_BUNDLE)).unwrap(), initial);
+            }
+            fs::remove_file(keep).unwrap();
+            for _ in 0..2 {
+                let (_, warnings) = retire_wrappers(&roots, &store, || Ok(())).unwrap();
+                assert!(warnings.is_empty());
+                for (root, initial) in roots.iter().zip(&fingerprints) {
+                    assert_eq!(wrapper_state(root), WrapperState::Absent);
+                    assert!(!root.join(REAL_BUNDLE).exists());
+                    assert_eq!(fs::read(root.join(VERIFIED_MARKER)).unwrap(), b"verified");
+                    assert_eq!(fs::read(root.join(".payload")).unwrap(), b"payload");
+                    assert_eq!(&crate::computer_use::fingerprint_bundle(&root.join(CLI_BUNDLE)).unwrap(), initial);
+                }
             }
         }
 

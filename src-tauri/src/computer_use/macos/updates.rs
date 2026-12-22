@@ -9,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
 use super::{
-    atomic_json, execute, fingerprint, inspect, plist_at, running, verify_signature, Installation,
+    atomic_json, execute, fingerprint, plist_at, running, verify_signature, Installation,
     VENDOR_REQUIREMENT,
 };
 use crate::computer_use::native::Selection;
@@ -452,10 +452,15 @@ impl Controller {
                     self.mark_official()?;
                 }
                 let v = version(&original)?;
-                let selection = compatible_selection(super::supported_selection_at(&original), j.desired);
+                let supported = super::supported_selection_at(&original);
+                let builtin = supported.as_ref().is_ok_and(|s| s.builtin_prewarm);
+                let mut requested = j.desired;
+                if builtin { requested.prewarm = false; }
+                let selection = compatible_selection(supported.map(|s| s.patches), requested);
                 j.adapter_version = env!("CARGO_PKG_VERSION").into();
                 j.attempted_stamp = Some(stamp.clone());
-                if selection.is_empty() || inspect(&original).is_err() {
+                let builtin_only = requested.is_empty() && builtin && j.desired.prewarm && !managed;
+                if selection.is_empty() && !builtin_only {
                     j.phase = Phase::Unsupported;
                     j.applied = if managed {
                         super::selection_at(app)?
@@ -465,10 +470,12 @@ impl Controller {
                     j.message = "新版还没适配，先保持官方原样，适配后自动重试".into();
                     return Ok(());
                 }
-                j.phase = Phase::Applying;
-                j.message = "正在把功能装回新版".into();
-                self.save(j)?;
-                self.installation.apply(&j.identity, selection)?;
+                if !builtin_only {
+                    j.phase = Phase::Applying;
+                    j.message = "正在把功能装回新版".into();
+                    self.save(j)?;
+                    self.installation.apply(&j.identity, selection)?;
+                }
                 verify_signature(app, None)?;
                 j.applied = selection;
                 j.observed_stamp = bundle_stamp(app)?;
@@ -478,12 +485,16 @@ impl Controller {
                 j.attempted_stamp = Some(j.observed_stamp.clone());
                 j.error = None;
                 j.resume_phase = None;
-                j.phase = if selection == j.desired {
+                j.phase = if selection == requested {
                     Phase::Watching
                 } else {
                     Phase::Unsupported
                 };
-                j.message = if selection == j.desired {
+                j.message = if builtin_only {
+                    "预热已由 Desktop 管理，保留官方应用"
+                } else if selection == requested && builtin && j.desired.prewarm {
+                    "更新完成，功能已装回，预热由 Desktop 管理"
+                } else if selection == requested {
                     "更新完成，功能已装回"
                 } else {
                     "能装的功能已装回，其余等适配"
@@ -601,6 +612,7 @@ impl Controller {
                 j.desired = r.selection.context("安装记录缺少功能组合")?;
                 j.applied = j.desired;
                 j.identity = r.identity;
+                j.adapter_version = env!("CARGO_PKG_VERSION").into();
                 j.observed_stamp = bundle_stamp(&c.installation.app)?;
                 j.source_version = r.version;
                 j.phase = Phase::Watching;

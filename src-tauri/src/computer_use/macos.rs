@@ -20,6 +20,7 @@ const BUNDLE_ID: &str = "com.anthropic.claudefordesktop";
 const VENDOR_REQUIREMENT: &str = "anchor apple generic and certificate leaf[subject.OU] = \"Q6L2SF6YDW\" and identifier \"com.anthropic.claudefordesktop\"";
 const IDENTITY_KEYS: &[&str] = &[
     "com.apple.application-identifier",
+    "com.apple.developer.associated-domains",
     "com.apple.developer.team-identifier",
     "keychain-access-groups",
     "com.apple.security.application-groups",
@@ -175,7 +176,7 @@ pub(super) fn inspect(app: &Path) -> Result<(String, asar::PatchState)> {
         let selected = structure::selection(app)?;
         let state = if selected.is_empty() {
             asar::PatchState::Pristine
-        } else if structure::needs_upgrade(app, selected)? {
+        } else if structure::needs_upgrade(app, selected)? || needs_resigning(app)? {
             asar::PatchState::Legacy
         } else {
             asar::PatchState::Patched
@@ -236,15 +237,26 @@ fn verify_archive_integrity(app: &Path, info: &plist::Value, relative: &str) -> 
     Ok(())
 }
 
-pub(super) fn supported_selection_at(app: &Path) -> Result<super::native::Selection> {
+pub(super) struct Support {
+    pub patches: super::native::Selection,
+    pub builtin_prewarm: bool,
+}
+
+pub(super) fn supported_selection_at(app: &Path) -> Result<Support> {
     let (version, _) = inspect(app)?;
     let extended = super::native::supports_extended(&version) || !asar::has_recipe(&version);
-    Ok(super::native::Selection { computer_use: true, chinese: extended, simulators: extended,
-        prewarm: extended, fast_mode_status: extended })
+    let builtin = !asar::has_recipe(&version) && asar::builtin_prewarm(&app.join("Contents/Resources/app.asar"))?;
+    Ok(Support {
+        patches: super::native::Selection {
+            computer_use: true, chinese: extended, simulators: extended,
+            prewarm: extended && !builtin, fast_mode_status: extended,
+        },
+        builtin_prewarm: builtin,
+    })
 }
 
 fn check_selection_at(app: &Path, selection: super::native::Selection) -> Result<()> {
-    let supported = supported_selection_at(app)?;
+    let supported = supported_selection_at(app)?.patches;
     ensure!(selection.mask() & !supported.mask() == 0 && (!selection.chinese || supported.chinese),
         "当前 Desktop 尚未验证所选原生功能");
     Ok(())
@@ -278,6 +290,9 @@ fn verify_original(app: &Path, log: Option<&Path>) -> Result<String> {
 }
 
 fn running(app: &Path) -> Result<bool> {
+    if app == Path::new(APP) && crate::procs::any_desktop_running() {
+        return Ok(true);
+    }
     let out = execute(Command::new("/bin/ps").args(["-axo", "comm="]), None)?;
     Ok(String::from_utf8_lossy(&out.stdout).lines().any(|line| {
         let path = Path::new(line.trim());
@@ -308,6 +323,26 @@ fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
         let _ = fs::remove_file(tmp);
     }
     result
+}
+
+fn read_entitlements(target: &Path, log: Option<&Path>) -> Result<plist::Value> {
+    let out = execute(
+        Command::new("/usr/bin/codesign").args(["-d", "--entitlements", ":-"]).arg(target),
+        log,
+    )?;
+    if out.stdout.is_empty() {
+        return Ok(plist::Value::Dictionary(plist::Dictionary::new()));
+    }
+    plist::Value::from_reader(std::io::Cursor::new(out.stdout)).context("解析原始 entitlements")
+}
+
+fn needs_resigning(app: &Path) -> Result<bool> {
+    if app.join("Contents/embedded.provisionprofile").try_exists()?
+        || !app.join("Contents/MacOS/Claude").is_file() {
+        return Ok(false);
+    }
+    let value = read_entitlements(app, None)?;
+    Ok(value.as_dictionary().is_some_and(|dict| IDENTITY_KEYS.iter().any(|key| dict.contains_key(*key))))
 }
 
 fn clean_entitlements(mut value: plist::Value) -> Result<plist::Value> {
@@ -370,18 +405,7 @@ fn sign(app: &Path, identity: &str, transaction: &Path) -> Result<()> {
     let entitlements = signing_workspace(transaction)?;
     let mut plans = Vec::new();
     for (i, target) in files.iter().enumerate() {
-        let out = execute(
-            Command::new("/usr/bin/codesign")
-                .args(["-d", "--entitlements", ":-"])
-                .arg(target),
-            Some(&log),
-        )?;
-        let value = if out.stdout.is_empty() {
-            plist::Value::Dictionary(plist::Dictionary::new())
-        } else {
-            plist::Value::from_reader(std::io::Cursor::new(out.stdout))
-                .context("解析原始 entitlements")?
-        };
+        let value = read_entitlements(target, Some(&log))?;
         let path = entitlements.join(format!("{i:03}.plist"));
         clean_entitlements(value)?.to_file_xml(&path)?;
         plans.push((target, path));
@@ -412,7 +436,9 @@ fn sign(app: &Path, identity: &str, transaction: &Path) -> Result<()> {
             Some(&log),
         )?;
     }
-    verify_signature(app, Some(&log))
+    verify_signature(app, Some(&log))?;
+    ensure!(!needs_resigning(app)?, "重签后仍有依赖原签名配置的权限");
+    Ok(())
 }
 
 pub(super) fn selection_at(app: &Path) -> Result<super::native::Selection> {
@@ -572,6 +598,21 @@ impl Installation {
     fn save(&self, record: &Record) -> Result<()> {
         atomic_json(&self.store.join("installation.json"), record)
     }
+
+    fn complete(
+        &self, record: &Record, message: &str, cleanup: impl FnOnce() -> Vec<Result<()>>,
+    ) -> Result<String> {
+        self.save(record)?;
+        // 清理失败不能让外层回滚已经提交的 Desktop。
+        let warnings: Vec<_> = cleanup().into_iter().filter_map(Result::err)
+            .map(|error| format!("{error:#}")).collect();
+        Ok(if warnings.is_empty() {
+            message.into()
+        } else {
+            format!("{message}；临时文件待清理：{}", warnings.join("；"))
+        })
+    }
+
     fn sibling(&self, id: uuid::Uuid, suffix: &str) -> Result<PathBuf> {
         Ok(self
             .app
@@ -700,6 +741,21 @@ impl Installation {
     fn apply(&self, identity: &str, selected: super::native::Selection) -> Result<String> {
         let _lock = self.lock()?;
         ensure_stopped(&self.app)?;
+        if self.app == Path::new(APP) && self.app.exists() {
+            let info = plist_at(&self.app)?;
+            let version = info.as_dictionary()
+                .and_then(|d| d.get("CFBundleShortVersionString"))
+                .and_then(plist::Value::as_string).context("缺少 Desktop 版本")?;
+            if native_fast_target(version) {
+                return crate::fastmode::native_change(version, selected.fast_mode_status, || {
+                    self.apply_locked(identity, selected)
+                });
+            }
+        }
+        self.apply_locked(identity, selected)
+    }
+
+    fn apply_locked(&self, identity: &str, selected: super::native::Selection) -> Result<String> {
         if selected.is_empty() {
             return self.restore_locked();
         }
@@ -778,7 +834,7 @@ impl Installation {
         record.previous_modified_hash = Some(before.clone());
         record.phase = "preparing".into();
         self.save(&record)?;
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<String> {
             execute(
                 Command::new("/usr/bin/ditto")
                     .arg(self.baseline(&record))
@@ -804,9 +860,9 @@ impl Installation {
             }
             record.phase = "installed".into();
             record.previous_modified_hash = None;
-            self.save(&record)?;
-            fs::remove_dir_all(&retired).context("安装完成，但旧暂存应用清理失败")?;
-            Ok(())
+            self.complete(&record, "已安装。去 Claude 设置里打开对应开关或切换语言", || {
+                vec![fs::remove_dir_all(&retired).context("清理旧暂存应用失败")]
+            })
         })();
         if let Err(error) = result {
             if fingerprint(&self.app).ok().as_deref() == Some(&before) {
@@ -823,11 +879,15 @@ impl Installation {
             }
             return Err(error);
         }
-        Ok("已安装。去 Claude 设置里打开对应开关或切换语言".into())
+        result
     }
 
     fn restore(&self) -> Result<String> {
         let _lock = self.lock()?;
+        // 官方更新可能先下载新的 CLI，旧会话仍固定使用原来的版本。
+        if self.app == Path::new(APP) && self.record()?.is_some_and(|r| native_fast_target(&r.version)) {
+            return crate::fastmode::with_direct_cli(|| self.restore_locked());
+        }
         self.restore_locked()
     }
 
@@ -843,10 +903,10 @@ impl Installation {
         if self.app.try_exists()? {
             let current = fingerprint(&self.app)?;
             if current == record.baseline_hash {
-                self.clear_staging(&record)?;
                 record.phase = "restored".into();
-                self.save(&record)?;
-                return Ok("应用已经是官方原版，备份保留".into());
+                return self.complete(&record, "应用已经是官方原版，备份保留", || {
+                    vec![self.clear_staging(&record)]
+                });
             }
             ensure!(
                 record.modified_hash.as_deref() == Some(current.as_str())
@@ -885,18 +945,46 @@ impl Installation {
             fingerprint(&self.app)? == record.baseline_hash,
             "还原后哈希不一致，备份仍保留"
         );
-        self.clear_staging(&record)?;
         record.phase = "restored".into();
-        self.save(&record)?;
-        if retired.exists() {
-            let _ = fs::remove_dir_all(retired);
-        }
-        Ok("已还原官方应用".into())
+        self.complete(&record, "已还原官方应用", || {
+            vec![self.clear_staging(&record), if retired.exists() {
+                fs::remove_dir_all(&retired).context("清理旧暂存应用失败")
+            } else { Ok(()) }]
+        })
     }
 }
 
 pub fn status() -> Result<Status> {
     Installation::standard()?.status()
+}
+
+pub(crate) fn native_fast_target(version: &str) -> bool {
+    !asar::has_recipe(version) && structure::native_fast(version)
+}
+
+pub(crate) fn packed_fast_state(app: &Path) -> Result<Option<bool>> {
+    let (version, _) = inspect(app)?;
+    ensure!(native_fast_target(&version), "当前版本不支持原生 Fast");
+    if !selection_at(app)?.fast_mode_status { return Ok(None); }
+    Ok(Some(!structure::fast_needs_upgrade(app)?))
+}
+
+pub(crate) fn set_packed_fast(enabled: bool, identity: Option<&str>) -> Result<String> {
+    let installation = Installation::standard()?;
+    let (version, _) = inspect(&installation.app)?;
+    ensure!(native_fast_target(&version), "Desktop 版本已变化，请重新扫描");
+    let current = selection_at(&installation.app)?;
+    let selected = super::native::Selection { fast_mode_status: enabled, ..current };
+    let record = installation.record()?;
+    let identity = identity.filter(|s| !s.is_empty())
+        .or_else(|| record.as_ref().map(|r| r.identity.as_str())).unwrap_or_default();
+    updates::manual_change(selected.is_empty(), || {
+        ensure!(selection_at(&installation.app)? == current, "原生功能选择已变化，请重新扫描");
+        if current.is_empty() && !enabled {
+            return crate::fastmode::native_change(&version, false, || Ok("已移除旧启动器".into()));
+        }
+        installation.apply(identity, selected)
+    })
 }
 pub fn install(identity: &str) -> Result<String> {
     Installation::standard()?.install(identity)
@@ -913,7 +1001,7 @@ pub fn apply_copy(
     Installation::copy(app, store)?.apply(identity, selected)
 }
 pub fn restore() -> Result<String> {
-    Installation::standard()?.restore()
+    Installation::standard()?.apply("", Default::default())
 }
 
 pub fn status_copy(app: &Path, store: &Path) -> Result<Status> {
@@ -939,6 +1027,7 @@ mod tests {
         fs::create_dir_all(app.join("Contents/Resources")).unwrap();
         let framework = "Contents/Frameworks/Electron Framework.framework/Electron Framework";
         fs::create_dir_all(app.join(framework).parent().unwrap()).unwrap();
+        let builtin = asar::builtin_prewarm(&original.join("Contents/Resources/app.asar")).unwrap();
         for bits in 0..32u8 {
             for name in ["Contents/Info.plist", "Contents/Resources/app.asar", structure::PACKED, framework] {
                 fs::copy(original.join(name), app.join(name)).unwrap();
@@ -948,6 +1037,11 @@ mod tests {
                 fast_mode_status: bits & 8 != 0, chinese: bits & 16 != 0,
             };
             assert!(selection_at(&app).unwrap().is_empty());
+            if selected.prewarm && builtin {
+                assert!(check_selection_at(&app, selected).is_err());
+                assert!(selection_at(&app).unwrap().is_empty());
+                continue;
+            }
             patch(&app, selected).unwrap();
             assert_eq!(selection_at(&app).unwrap(), selected, "combination {bits}");
             let (_, state) = inspect(&app).unwrap();
@@ -1014,6 +1108,7 @@ mod tests {
         }
         let clean = clean_entitlements(plist::Value::Dictionary(dict)).unwrap();
         let clean = clean.as_dictionary().unwrap();
+        assert!(!clean.contains_key("com.apple.developer.associated-domains"));
         assert_eq!(clean.len(), 2);
         assert_eq!(
             clean["com.apple.security.virtualization"].as_boolean(),
@@ -1091,6 +1186,48 @@ mod tests {
         };
         fs::write(dir.path().join("installation.json"), "not json").unwrap();
         assert!(installation.record().is_err());
+    }
+
+    #[test]
+    fn completed_records_survive_cleanup_failures_and_failed_saves_skip_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let installation = Installation {
+            app: dir.path().join("Claude.app"),
+            store: dir.path().to_path_buf(),
+        };
+        let mut record = Record {
+            schema: 2, id: uuid::Uuid::new_v4(), target: installation.app.clone(),
+            version: "19.39161.7".into(), identity: "A".repeat(40),
+            baseline_hash: "baseline".into(), modified_hash: Some("modified".into()),
+            phase: "installed".into(), selection: None, previous_modified_hash: None,
+        };
+        let blocked = dir.path().join("blocked");
+        let disposable = dir.path().join("disposable");
+        fs::write(&blocked, "keep").unwrap();
+        for phase in ["installed", "restored"] {
+            record.phase = phase.into();
+            fs::create_dir(&disposable).unwrap();
+            let message = installation.complete(&record, "已完成", || {
+                assert_eq!(installation.record().unwrap().unwrap().phase, phase);
+                vec![
+                    fs::remove_dir_all(&blocked).context("旧暂存应用未清理"),
+                    fs::remove_dir_all(&disposable).context("其他暂存目录未清理"),
+                ]
+            }).unwrap();
+            assert!(message.starts_with("已完成；临时文件待清理："));
+            assert_eq!(fs::read_to_string(&blocked).unwrap(), "keep");
+            assert!(!disposable.exists());
+            assert_eq!(installation.record().unwrap().unwrap().phase, phase);
+        }
+        let record_path = installation.store.join("installation.json");
+        fs::remove_file(&record_path).unwrap();
+        fs::create_dir(&record_path).unwrap();
+        let cleaned = std::cell::Cell::new(false);
+        assert!(installation.complete(&record, "已完成", || {
+            cleaned.set(true);
+            vec![Ok(())]
+        }).is_err());
+        assert!(!cleaned.get());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::discovery::{PoolCombo, PoolKind};
 use crate::link;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod code_dirs;
 
 #[derive(Debug, Clone, Serialize)]
@@ -19,7 +19,7 @@ pub struct UnifyPlan {
     pub to_merge: Vec<PoolCombo>,
     pub already_unified: Vec<PoolCombo>,
     pub foreign_junctions: Vec<PoolCombo>,
-    /// Windows Desktop rejects reparse points at private Code directories.
+    /// Desktop requires ordinary directories for private Code storage.
     pub private_dirs: bool,
     pub repairable: Vec<PoolCombo>,
 }
@@ -71,10 +71,10 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-/// Windows Code profiles keep independent directories. For linked pools,
+/// Code profiles on macOS and Windows keep independent directories. For linked pools,
 /// use the real directory with the most sessions (tombstones break ties).
 pub fn plan_unify(combos: &[PoolCombo], pool: PoolKind) -> Option<UnifyPlan> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if pool == PoolKind::Code {
         return code_dirs::plan(combos);
     }
@@ -248,8 +248,8 @@ pub fn bak_name(org_id: &str) -> String {
 }
 
 pub fn apply_unify(plan: &UnifyPlan) -> Result<UnifyReport> {
-    if cfg!(windows) && plan.pool == PoolKind::Code {
-        bail!("Windows Code 会话必须使用普通目录，不能创建目录联接");
+    if cfg!(any(windows, target_os = "macos")) && plan.pool == PoolKind::Code {
+        bail!("Code 会话必须使用普通目录，不能创建目录链接");
     }
     if plan.canonical.is_junction {
         bail!("canonical 不能是链接");
@@ -295,7 +295,7 @@ pub fn apply_unify(plan: &UnifyPlan) -> Result<UnifyReport> {
 }
 
 /// Resolve all paths from a fresh scan, never from frontend-supplied paths.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn repair_code_dirs(combos: &[PoolCombo]) -> Result<usize> {
     code_dirs::repair(combos)
 }

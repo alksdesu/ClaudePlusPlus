@@ -6,6 +6,8 @@ pub(crate) mod assets;
 mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::fingerprint as fingerprint_bundle;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{native_fast_target, packed_fast_state, set_packed_fast};
 #[cfg(any(test, target_os = "macos"))]
 mod macos_recipe;
 pub mod native;

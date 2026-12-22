@@ -289,6 +289,15 @@ impl Archive {
         found.with_context(|| format!("未找到{label}入口"))
     }
 
+    fn builtin_prewarm(&mut self, sessions: &str) -> Result<bool> {
+        if !sessions.contains("{forSpare:!0}") { return Ok(false); }
+        let Some(helper) = rules::prewarm_helper(sessions)? else { return Ok(false); };
+        if !helper.for_spare { return Ok(false); }
+        let source = self.source(&[".vite", "build", &helper.file])?;
+        rules::validate_builtin_spare(std::str::from_utf8(&source)?, &helper.export)?;
+        Ok(true)
+    }
+
     fn prewarm_gate(&mut self, name: String, sessions: String) -> Result<(String, String)> {
         let Some(helper) = rules::prewarm_helper(&sessions)? else {
             return Ok((name, sessions));
@@ -314,6 +323,13 @@ pub(super) fn header_hash(path: &Path) -> Result<String> {
 
 const PREWARM_MARKER: &str = "async sparePrewarmSupport(){";
 
+#[cfg(target_os = "macos")]
+pub(super) fn builtin_prewarm(path: &Path) -> Result<bool> {
+    let mut archive = Archive::open(path)?;
+    let (_, sessions) = archive.locate_prewarm()?;
+    archive.builtin_prewarm(&sessions)
+}
+
 /// 规则路径：结构化锚点现场识别，不需要逐版本记录
 pub(super) fn rules_selection(
     path: &Path,
@@ -323,11 +339,12 @@ pub(super) fn rules_selection(
     let (_, main) = archive.locate_main()?;
     let mask = rules::main_mask(&main, platform)?;
     let (name, prewarm) = archive.locate_prewarm()?;
+    let start = rules::fast_start_installed(&prewarm)?;
     ensure!(
-        rules::fast_start_installed(&prewarm)? != Some(true) || mask & rules::FAST_STATUS != 0,
+        start != Some(true) || mask & rules::FAST_STATUS != 0,
         "Fast 启动设置与模型入口状态不一致"
     );
-    if platform == rules::Platform::Windows && mask & rules::FAST_STATUS != 0 {
+    if platform.native_fast() && mask & rules::FAST_STATUS != 0 {
         let env = rules::fast_environment_installed(&main)?;
         ensure!(
             env == rules::remote_fast_installed(&prewarm)?,
@@ -335,14 +352,24 @@ pub(super) fn rules_selection(
         );
         let gateway = rules::gateway_installed(&prewarm)?;
         ensure!(!gateway || env, "Fast 网关设置缺少本机环境支持");
+        if platform == rules::Platform::MacosNative {
+            ensure!(start.is_some(), "未识别 Fast 会话启动设置");
+            ensure!(env == gateway && (!gateway || start == Some(true)), "Fast 原生补丁不完整");
+            ensure!(!rules::acknowledgement_installed(&prewarm)? || gateway, "Fast 切换回执缺少网关设置");
+        }
     }
     let uses_rollout = rules::prewarm_uses_rollout(&prewarm)?;
-    let claim = archive.prewarm_claim(&prewarm)?;
-    let (_, gate) = archive.prewarm_gate(name, prewarm)?;
-    let prewarm_installed = rules::prewarm_installed(&gate)?;
-    if let Some((_, source)) = claim {
-        ensure!(rules::prewarm_claim_installed(&source)? == prewarm_installed, "预热门槛与接管参数状态不一致");
-    }
+    let prewarm_installed = if archive.builtin_prewarm(&prewarm)? {
+        false
+    } else {
+        let claim = archive.prewarm_claim(&prewarm)?;
+        let (_, gate) = archive.prewarm_gate(name, prewarm)?;
+        let installed = rules::prewarm_installed(&gate)?;
+        if let Some((_, source)) = claim {
+            ensure!(rules::prewarm_claim_installed(&source)? == installed, "预热门槛与接管参数状态不一致");
+        }
+        installed
+    };
     ensure!(
         (uses_rollout && prewarm_installed) == (mask & rules::PREWARM != 0),
         "原生预热模块与配置开关状态不一致"
@@ -356,10 +383,6 @@ pub(super) fn rules_selection(
     })
 }
 
-pub(super) fn rules_upgrade_needed(path: &Path) -> Result<bool> {
-    fast_upgrade_needed(path, rules::Platform::Macos)
-}
-
 pub(super) fn fast_upgrade_needed(path: &Path, platform: rules::Platform) -> Result<bool> {
     let mut archive = Archive::open(path)?;
     let (_, main) = archive.locate_main()?;
@@ -369,8 +392,25 @@ pub(super) fn fast_upgrade_needed(path: &Path, platform: rules::Platform) -> Res
     let (_, sessions) = archive.locate_prewarm()?;
     Ok(rules::fast_main_upgrade_needed(&main)?
         || rules::fast_start_installed(&sessions)? == Some(false)
-        || platform == rules::Platform::Windows
+        || platform == rules::Platform::MacosNative && !rules::acknowledgement_installed(&sessions)?
+        || platform.native_fast()
             && (!rules::fast_environment_installed(&main)? || !rules::gateway_installed(&sessions)?))
+}
+
+fn fast_sessions(source: &str, platform: rules::Platform) -> Result<String> {
+    let mut out = match rules::fast_start_installed(source)? {
+        Some(false) => rules::patch_fast_start(source)?,
+        None if platform != rules::Platform::MacosNative => source.to_owned(),
+        _ => anyhow::bail!("Fast 启动设置入口缺失或已修改"),
+    };
+    if platform.native_fast() {
+        out = rules::patch_remote_fast(&out)?;
+        out = rules::patch_gateway(&out)?;
+    }
+    if platform == rules::Platform::MacosNative {
+        out = rules::patch_acknowledgement(&out)?;
+    }
+    Ok(out)
 }
 
 pub(super) fn patch_with_rules(
@@ -384,11 +424,10 @@ pub(super) fn patch_with_rules(
         "必须从官方基线组合原生补丁"
     );
     let mut archive = Archive::open(path)?;
-    let (_, prewarm) = archive.locate_prewarm()?;
-    if platform == rules::Platform::Windows && mask & rules::FAST_STATUS != 0 {
-        ensure!(!rules::remote_fast_installed(&prewarm)?, "远程默认环境已修改");
-        ensure!(!rules::gateway_installed(&prewarm)?, "Fast 网关配置已修改");
-    }
+    let (session_name, prewarm) = archive.locate_prewarm()?;
+    ensure!(!selection.prewarm || !archive.builtin_prewarm(&prewarm)?, "预热已由 Desktop 管理");
+    let fast = (mask & rules::FAST_STATUS != 0)
+        .then(|| fast_sessions(&prewarm, platform)).transpose()?;
     let main_mask = if rules::prewarm_uses_rollout(&prewarm)? { mask } else { mask & !rules::PREWARM };
     drop(archive);
     if main_mask != 0 {
@@ -410,17 +449,11 @@ pub(super) fn patch_with_rules(
             replace_entry(path, archive, &name, modified.as_bytes())?;
         }
     }
-    if mask & rules::FAST_STATUS != 0 {
+    if let Some(modified) = fast {
         let mut archive = Archive::open(path)?;
         let (name, sessions) = archive.locate_prewarm()?;
-        let mut modified = sessions.clone();
-        if rules::fast_start_installed(&sessions)?.is_some() {
-            modified = rules::patch_fast_start(&modified)?;
-        }
-        if platform == rules::Platform::Windows {
-            modified = rules::patch_remote_fast(&modified)?;
-            modified = rules::patch_gateway(&modified)?;
-        }
+        ensure!(name == session_name, "Fast 会话模块在安装时发生变化");
+        let modified = if sessions == prewarm { modified } else { fast_sessions(&sessions, platform)? };
         if modified != sessions {
             replace_entry(path, archive, &name, modified.as_bytes())?;
         }
@@ -433,17 +466,16 @@ pub(super) fn patch_with_rules(
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn validate_rules(path: &Path) -> Result<()> {
+pub(super) fn validate_rules(path: &Path, platform: rules::Platform) -> Result<()> {
     let mut archive = Archive::open(path)?;
     let (_, main) = archive.locate_main()?;
-    if rules::main_mask(&main, rules::Platform::Macos)? == 0 {
+    if rules::main_mask(&main, platform)? == 0 {
         let (name, prewarm) = archive.locate_prewarm()?;
-        let mask = rules::Platform::Macos.supported();
+        let mask = platform.supported();
         let mask = if rules::prewarm_uses_rollout(&prewarm)? { mask } else { mask & !rules::PREWARM };
-        rules::patch_main(&main, rules::Platform::Macos, mask)?;
-        if rules::fast_start_installed(&prewarm)? == Some(false) {
-            rules::patch_fast_start(&prewarm)?;
-        }
+        rules::patch_main(&main, platform, mask)?;
+        fast_sessions(&prewarm, platform)?;
+        if archive.builtin_prewarm(&prewarm)? { return Ok(()); }
         if let Some((_, source)) = archive.prewarm_claim(&prewarm)? {
             if !rules::prewarm_claim_installed(&source)? { rules::patch_prewarm_claim(&source)?; }
         }

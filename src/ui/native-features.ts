@@ -13,6 +13,7 @@ export interface NativeStatus {
   installation: ComputerUseStatus;
   selection: NativeSelection;
   supportedFeatures: string[];
+  builtinPrewarm?: boolean;
   update?: DesktopUpdateStatus;
   platform?: string;
 }
@@ -82,6 +83,13 @@ export function canApply(v: FeatureView): boolean {
   return s.installation.canInstall && (s.installation.requiresSigning === false || s.installation.identities.some(i => i.fingerprint === v.identity));
 }
 function featureCard(f: Feature, v: FeatureView): string {
+  if (f.key === "prewarm" && v.status?.builtinPrewarm) {
+    return `<article class="feature-card" data-feature-id="prewarm">
+      <div class="feature-heading"><span class="feature-glyph" aria-hidden="true">⌘</span><span class="pill pill-registered">Desktop 内置</span></div>
+      <h2>${esc(f.name)}</h2><p>Desktop 会在凭据、CLI 版本和工作区条件满足时自动预热。</p>
+      <div class="feature-footer"><span class="dependency-note">由 Desktop 管理，无需安装补丁</span></div>
+    </article>`;
+  }
   const upgrade = f.key === "fastModeStatus" && v.nativeFastState === "outdated";
   const installed = f.key ? v.status?.selection[f.key] === true : false;
   const supported = f.key ? v.status?.supportedFeatures.includes(f.key) === true : false;

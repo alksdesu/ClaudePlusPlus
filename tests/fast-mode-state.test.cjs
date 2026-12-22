@@ -130,6 +130,33 @@ test('packed Windows installs, upgrades and restores the native patch independen
   assert.doesNotMatch(ui.renderUnderTest(), /Desktop 退出后会自动/);
 });
 
+test('macOS upgrades the native patch with a valid identity and preserves other features on removal', () => {
+  const { fm, state, ui } = packedWindows();
+  fm.msixPath = null;
+  fm.renderer.state = 'outdated';
+  fm.wrapper = 'deployed';
+  state.native.supportedFeatures = ['fastModeStatus', 'chinese'];
+  state.native.selection = { fastModeStatus: true, chinese: true };
+  Object.assign(state.native.installation, {
+    canInstall: true, canRestore: true, requiresSigning: true,
+    identities: [{ fingerprint: 'cert', name: 'Developer & Test' }],
+  });
+  assert.match(ui.renderUnderTest(), /data-action="fastmode-install" disabled/);
+  assert.match(ui.renderUnderTest(), /data-action="fastmode-uninstall" disabled/);
+  state.signingIdentity = 'cert';
+  const html = ui.renderUnderTest();
+  assert.match(html, /data-action="fastmode-install"\s*>升级 Fast 补丁/);
+  assert.match(html, /旧启动器待迁移/);
+  assert.match(html, /Developer &amp; Test|Developer & Test/);
+  assert.doesNotMatch(html, /UAC|管理员确认/);
+  state.native.update = { enabled: true, phase: 'waitingForReapply' };
+  assert.match(ui.renderUnderTest(), /data-action="fastmode-install" disabled/);
+  state.native.update.phase = 'watching';
+  state.native.selection.chinese = false;
+  state.signingIdentity = '';
+  assert.match(ui.renderUnderTest(), /data-action="fastmode-uninstall"\s*>还原 Fast 补丁/);
+});
+
 test('native Fast edits stay disabled while detection is incomplete or Desktop is running', () => {
   const { fm, state, ui } = packedWindows();
   const blocked = () => {

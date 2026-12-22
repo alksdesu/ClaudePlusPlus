@@ -217,7 +217,7 @@ function renderUnify(): string {
         <div>
           <div class="eyebrow">存储归一</div>
           <h1>会话目录与存储归一</h1>
-          <p class="lead">${code ? "Windows 的 Code 会话使用独立目录。根据 Desktop 日志和目录修改时间选择注册和注销的目标。Cowork 沙箱池仍可归一。" : "检查会话目录和归一状态。合并前会备份原目录。"}</p>
+          <p class="lead">${code ? "Code 会话按账号和组织独立保存。注册和注销前请核对当前会话目录。Cowork 沙箱池仍可归一。" : "检查会话目录和归一状态。合并前会备份原目录。"}</p>
         </div>
         <div class="head-actions">
           <button class="btn btn-secondary" data-action="refresh">重新扫描</button>
@@ -227,7 +227,7 @@ function renderUnify(): string {
         </div>
       </div>
       ${runningNote}
-      ${repairCount ? `<div class="banner banner-error"><span>旧版目录联接可能导致 Desktop 无法保存会话。修复会换成内容相同的普通目录，保留原目标和备份。</span>
+      ${repairCount ? `<div class="banner banner-error"><span>旧版目录链接可能导致 Desktop 无法保存会话。修复后各目录将独立保存，原目标和备份都会保留。</span>
         <button class="btn btn-primary btn-small" data-action="repair-code-dirs" ${anyDesktopRunning() || state.busy ? "disabled" : ""}>修复保存目录（${repairCount}）</button></div>` : ""}
       ${noCodeDir || code?.foreignJunctions.length ? '<div class="banner banner-error">发现无法核实的 Code 目录，Desktop 可能拒绝保存。请核对目录、链接目标与备份，这些目录不会被自动替换。</div>' : ""}
       ${
@@ -907,7 +907,7 @@ async function repairCodeDirs() {
   render();
   try {
     const count = await invoke<number>("repair_code_dirs");
-    toast(count ? `已修复 ${count} 个会话目录，原目标及备份已保留` : "没有可修复的目录联接");
+    toast(count ? `已修复 ${count} 个会话目录，原目标及备份已保留` : "没有可修复的目录链接");
   } catch (error) {
     toast(String(error), true);
   } finally {
@@ -1071,9 +1071,11 @@ function renderFastMode(): string {
   const fm = state.fastmode;
   const rendererNative = fm?.renderer.native === true;
   const macWrapper = fm?.msixPath == null && rendererNative;
+  const macNative = fm?.nativeFast && macWrapper;
+  const signing = macNative ? state.native?.installation : null;
   const running = anyDesktopRunning() || !!(fm?.nativeFast && state.native?.installation.running);
   const locked = state.busy || state.nativeScanning;
-  const actions = fm?.supported && fastActions(fm, locked || running);
+  const actions = fm?.supported && fastActions(fm, locked || running, state.native, state.signingIdentity);
   const head = `
       <div class="page-head">
         <div>
@@ -1104,7 +1106,7 @@ function renderFastMode(): string {
     : "";
   const pendingNote = state.watch?.pendingFastmode && fm.settings.auto && fm.settings.installed
     ? `<div class="banner">需要更新，Desktop 退出后会自动${
-        fm.nativeFast ? "修复 Fast 补丁，可能需要管理员确认" : rendererNative ? "重新部署 wrapper" : "补上（会弹一次 UAC）"
+        macNative ? "使用原签名身份修复 Fast 补丁" : fm.nativeFast ? "修复 Fast 补丁，可能需要管理员确认" : rendererNative ? "重新部署 wrapper" : "补上（会弹一次 UAC）"
       }</div>`
     : "";
   const failureNote = fm.settings.lastFailure
@@ -1118,7 +1120,7 @@ function renderFastMode(): string {
       ? `<span>${esc(fm.renderer.missingAnchors.join("、") || "无法核对 Desktop 文件，请重新扫描。")}</span>`
       : fm.renderer.state === "outdated"
         ? fm.nativeFast
-          ? "<span>旧版开关仍受默认禁用值影响。退出 Desktop 后点「升级 Fast 补丁」。</span>"
+          ? "<span>旧版补丁可能无法恢复会话的 Fast 选择。退出 Desktop 后点「升级 Fast 补丁」。</span>"
           : "<span>这是旧版补丁，退出 Desktop 后点「修复」补上模型菜单里的开关</span>"
         : "";
   const total = fm.speed.fast + fm.speed.standard;
@@ -1150,8 +1152,11 @@ function renderFastMode(): string {
             ${
               rendererNative
                 ? `${fm.nativeFast
-                    ? '<span>安装后，Desktop 不再给本机第三方 Code 会话默认写入 <span class="mono">CLAUDE_CODE_DISABLE_FAST_MODE=1</span>。手动关闭和组织策略仍然有效。</span><span>操作仅调整 Fast，保留其他原生功能。修改 Desktop 需要管理员确认，修改后的程序不再带官方签名。</span>'
+                    ? macNative
+                      ? "<span>启动和恢复本机 Code 会话时沿用 Fast 选择，保留手动关闭和组织策略。更改会重新签名，其他已安装功能会保留。</span>"
+                      : '<span>安装后，Desktop 不再给本机第三方 Code 会话默认写入 <span class="mono">CLAUDE_CODE_DISABLE_FAST_MODE=1</span>。手动关闭和组织策略仍然有效。</span><span>操作仅调整 Fast，保留其他原生功能。修改 Desktop 需要管理员确认，修改后的程序不再带官方签名。</span>'
                     : "<span>模型菜单里的 Fast 开关在「功能增强」页安装。</span>"}
+                   ${macNative && signing ? `<label class="signing-control">签名身份<select id="native-signing-identity" ${locked ? "disabled" : ""}><option value="">请选择</option>${signing.identities.map(i => `<option value="${esc(i.fingerprint)}" ${state.signingIdentity === i.fingerprint ? "selected" : ""}>${esc(i.name)}</option>`).join("")}</select></label>` : ""}
                    ${anchorsNote}<button class="btn btn-secondary" data-tab="features">去功能增强</button>`
                 : `${fm.renderer.file ? `<span>文件 <span class="mono">${esc(fm.renderer.file)}</span></span>` : ""}
                    ${fm.msixPath ? `<span class="mono">${esc(fm.msixPath)}</span>` : ""}
@@ -1191,7 +1196,7 @@ function renderFastMode(): string {
             <span class="pill ${watching ? "pill-registered" : "pill-pending"}">${watching ? "守护已启用" : settings.auto ? "等待安装" : "守护已关闭"}</span>
           </div>
           <div class="card-meta">
-            <span>${fm.nativeFast ? "自动修复可能需要管理员确认，移除 Fast 补丁后停止。" : settings.installed ? "还原官方后自动停止" : "安装后生效"}</span>
+            <span>${macNative ? "使用上次的签名身份，移除 Fast 补丁后停止。" : fm.nativeFast ? "自动修复可能需要管理员确认，移除 Fast 补丁后停止。" : settings.installed ? "还原官方后自动停止" : "安装后生效"}</span>
             ${settings.lastRepair ? `<span>上次修复 ${esc(settings.lastRepair)}</span>` : ""}
             ${!fm.nativeFast && patchedParts.length ? `<span>上次安装版本：${patchedParts.join(" · ")}</span>` : ""}
           </div>
@@ -1212,11 +1217,12 @@ function renderFastMode(): string {
 async function doFastMode(action: "install" | "uninstall") {
   const fm = state.fastmode;
   if (!fm || state.busy || state.nativeScanning || anyDesktopRunning()) return;
-  if (fastActions(fm, !!(fm.nativeFast && state.native?.installation.running))[action].disabled) return;
+  if (fastActions(fm, !!(fm.nativeFast && state.native?.installation.running), state.native, state.signingIdentity)[action].disabled) return;
   state.busy = true;
   render();
   try {
-    const report = await invoke<FastModeReport>(action === "install" ? "fastmode_install" : "fastmode_uninstall");
+    const report = await invoke<FastModeReport>(action === "install" ? "fastmode_install" : "fastmode_uninstall",
+      fm.nativeFast && fm.msixPath == null ? { identity: state.signingIdentity } : undefined);
     if (fm.nativeFast) {
       state.nativeDraft.fastModeStatus = action === "install";
       state.nativeResult = null;

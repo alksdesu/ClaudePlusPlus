@@ -30,7 +30,10 @@ rule!(
     concat!(
         r#"\.sessionSettings\},(?P<filtered>[\w$]+)=[\w$]+\.[\w$]+\([\w$]+,(?P<launcher>[\w$]+)\?"host_launcher":"#,
         r#"(?P<restricted>[\w$]+)\?"restricted_program":void 0\),(?P<choice>[\w$]+)=(?P<input>[\w$]+)\.fastMode\?\?(?P<session>[\w$]+)\?\.fastModePressed"#,
-        r#"(?P<added>\?\?\(.+?\))?,[\w$]+=\{cwd:(?P<cwd>[\w$]+),model:(?P<model>![\w$]+&&(?P<input2>[\w$]+)\.model\|\|[\w$]+\.send\|\|"default"),"#,
+        r#"(?P<added>\?\?\([^;]{1,1500}?\))?,"#,
+        r"(?:[\w$]+=[\w$]+=>\{let [\w$]+=this\.deps\.held\([\w$]+\),[\w$]+=[\w$]+&&this\.deps\.emitHostNoticeRow\([\w$]+,[\w$]+\);",
+        r"return [\w$]+&&\([\w$]+\.toldOnceRowUuids\?\?=\[\]\)\.push\([\w$]+\),[\w$]+!==void 0\},)?",
+        r#"[\w$]+=\{cwd:(?P<cwd>[\w$]+),model:(?P<model>![\w$]+&&(?P<input2>[\w$]+)\.model\|\|[\w$]+\.send\|\|"default"),"#,
         r#"[^;]{0,210}?managedSettings:(?P<managed>[\w$]+\.settings),settings:\{\.\.\.(?P<filtered2>[\w$]+),"#,
         r#"[^;]{0,100}?\.\.\.(?P<choice2>[\w$]+)!==void 0&&\{fastMode:(?P<choice3>[\w$]+)\},"#,
         r#"[^;]{0,340}?cliRunsOnThisHost:(?P<remote>[\w$]+)===void 0,(?:handOver:[\w$]+,)?spawnEnv:(?P<env>[\w$]+),surface:"code""#
@@ -40,6 +43,113 @@ rule!(
 const ORG: &str = "CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK";
 const NETWORK: &str = "CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS";
 type Edit = (usize, usize, String);
+
+rule!(
+    acknowledgement,
+    concat!(
+        r"function (?P<update>[\w$]+)\((?P<session>[\w$]+),(?P<on>[\w$]+)\)\{",
+        r"let\{fastModeState:[\w$]+,fastModeDisabledReason:[\w$]+\}=(?P<s2>[\w$]+);return (?P<on2>[\w$]+)\?",
+        r#"\([^;]{1,255}?\.fastModeDisabledReason==="sdk_opt_in_required"&&\((?P<s3>[\w$]+)\.fastModeDisabledReason=void 0(?P<end>\))"#,
+        r"(?P<added>,[^;]{1,480}?)?\):\((?P<s4>[\w$]+)\.fastModeBeforeOff\?\?=",
+    )
+);
+
+rule!(
+    user_choice,
+    concat!(
+        r#"(?:(?:async setFastMode\((?P<id>[\w$]+),(?P<on>[\w$]+),(?P<source>[\w$]+)="user"\)\{let (?P<original>[\w$]+)=this\.sessions\.get\((?P<id2>[\w$]+)\);)"#,
+        r"|async function (?P<handler>[\w$]+)\((?P<deps>[\w$]+),(?P<target>[\w$]+),(?P<value>[\w$]+),(?P<by>[\w$]+)\)\{let\{sessionId:[\w$]+\}=[\w$]+;)",
+        r#"(?:[^{}]{0,150}\$\{[\w$]+\})?[^{}]{0,700}?(?P<save>[\w$]+)\.saveSession\((?P<session>[\w$]+)\)\);let\{model:(?P<model>[\w$]+)\}=(?P<s3>[\w$]+);"#,
+        r#".{0,240}?if\((?P<source2>[\w$]+)==="user"\?\((?P<s4>[\w$]+)\.fastModePressed=(?P<on2>[\w$]+),"#,
+        r"(?P<s5>[\w$]+)\.fastModePressedModel=(?P<model2>[\w$]+)(?P<added>,[^;]{1,470}?)?\):(?P<s6>[\w$]+)\.query&&"
+    )
+);
+
+rule!(
+    session_choice,
+    concat!(
+        r"fastModeState:(?P<s>[\w$]+)\.fastModeState,fastModeDisabledReason:(?P<s2>[\w$]+)\.fastModeDisabledReason,",
+        r"fastModeOffByCredits:(?P<s3>[\w$]+)\.fastModeOffByCredits!==void 0,",
+        r"fastModeByAgent:(?P<s4>[\w$]+)\.fastModeAgentPick\?\?(?P<s5>[\w$]+)\.(?P<press>fastModePressed)",
+        r"(?P<added>\?\?[^,;]{1,240})?,outputStyle:"
+    )
+);
+
+// SDK 确认重新开启后，上一轮的 off 会盖住原生菜单刚提交的选择。
+fn acknowledgement_edits(text: &str) -> Result<Vec<Edit>> {
+    let caps = only(acknowledgement(), text, &[&["session", "s2", "s3", "s4"], &["on", "on2"]], "Fast 切换回执")?;
+    let provider = only(provider(), text, &[], "Code 认证来源")?;
+    let session = &caps["session"];
+    let update = regex::escape(&caps["update"]);
+    let call = Regex::new(&format!(
+        r"\.applyFlagSettings\(\{{fastMode:(?P<on>[\w$]+)\}}\)\),(?P<s>[\w$]+)\.query===[\w$]+&&{update}\((?P<s2>[\w$]+),(?P<on2>[\w$]+)\)&&[\w$]+\.emitSessionUpdated\((?P<s3>[\w$]+)\)"
+    ))?;
+    only(&call, text, &[&["s", "s2", "s3"], &["on", "on2"]], "Fast 切换回执调用")?;
+    // 回执函数里的参数可能遮蔽主进程模块的同名导入。
+    let helper = format!("{}LocalFast", &caps["update"]);
+    let predicate = format!(
+        r#"function {helper}(session){{return {}.type==="3p"&&session.backend?.remoteTarget===void 0&&session.launcherAtSpawn!==!0}}"#,
+        &provider["host"]
+    );
+    let code = format!(
+        concat!(
+            r#",{helper}({s})&&{s}.fastModePressed===!0&&"#,
+            r#"{s}.fastModePressedModel==={s}.model&&!{s}.fastModeOffByCredits&&"#,
+            r#"{s}.fastModeDisabledReason===void 0&&{s}.fastModeState==="off"&&({s}.fastModeState=void 0)"#
+        ),
+        helper = helper, s = session
+    );
+    let start = caps.get(0).unwrap().start();
+    let pick = only(user_choice(), text, &[
+        &["id", "id2"], &["session", "s3", "s4", "s5", "s6"], &["model", "model2"],
+    ], "Fast 会话选择保存")?;
+    let (receiver, session_arg, on, source) = if let Some(handler) = pick.name("handler") {
+        let delegate = Regex::new(&format!(
+            r#"async setFastMode\((?P<id>[\w$]+),(?P<on>[\w$]+),(?P<by>[\w$]+)="user"\)\{{let (?P<item>[\w$]+)=this\.sessions\.get\((?P<i2>[\w$]+)\);[^;]{{0,140}};return {}\(\{{[^}}]{{0,300}}saveSession:[\w$]+=>this\.saveSession\([\w$]+\)[^}}]{{0,300}}\}},(?P<item2>[\w$]+),(?P<on2>[\w$]+),(?P<by2>[\w$]+)\)\}}"#,
+            regex::escape(handler.as_str())
+        ))?;
+        only(&delegate, text, &[&["id","i2"], &["item","item2"], &["on","on2"], &["by","by2"]], "Fast 会话选择委托")?;
+        (&pick["deps"], &pick["target"], &pick["value"], &pick["by"])
+    } else {
+        ("this", &pick["original"], &pick["on"], &pick["source"])
+    };
+    ensure!(receiver == &pick["save"] && session_arg == &pick["session"]
+        && on == &pick["on2"] && source == &pick["source2"], "Fast 会话保存变量不一致");
+    let persist = format!(
+        concat!(
+            ",{helper}({s})&&(!{on}||{s}.sessionSettings?.fastMode===!1)&&",
+            "({s}.sessionSettings={{...{s}.sessionSettings,fastMode:{on}?void 0:!1}},{receiver}.saveSession({s}))"
+        ),
+        helper = helper, s = &pick["session"], on = on, receiver = receiver
+    );
+    let pos = pick.name("model2").context("缺少 Fast 模型选择")?.end();
+    let meta = only(session_choice(), text, &[&["s", "s2", "s3", "s4", "s5"]], "Fast 会话元数据")?;
+    let at_meta = meta.name("press").context("缺少 Fast 会话元数据")?.end();
+    let fallback = format!("??({helper}({s})&&{s}.sessionSettings?.fastMode===!1?!1:void 0)", s = &meta["s"]);
+    if let Some(existing) = caps.name("added") {
+        ensure!(existing.as_str() == code && text[..start].ends_with(&predicate), "Fast 切换回执引用不一致");
+        ensure!(pick.name("added").is_some_and(|v| v.as_str() == persist)
+            && meta.name("added").is_some_and(|v| v.as_str() == fallback)
+            && text.matches(&helper).count() == 4, "Fast 保存选择引用不一致");
+        return Ok(Vec::new());
+    }
+    ensure!(!text.contains(&helper) && pick.name("added").is_none() && meta.name("added").is_none(),
+        "Fast 切换回执名称冲突");
+    let at = caps.name("end").context("缺少 Fast 开启分支")?.end();
+    Ok(vec![(start, start, predicate), (at, at, code), (pos, pos, persist), (at_meta, at_meta, fallback)])
+}
+
+pub(crate) fn acknowledgement_installed(text: &str) -> Result<bool> {
+    Ok(acknowledgement_edits(text)?.is_empty())
+}
+
+pub(crate) fn patch_acknowledgement(text: &str) -> Result<String> {
+    let mut edits = acknowledgement_edits(text)?;
+    ensure!(!edits.is_empty(), "Fast 切换回执已更新");
+    let modified = splice(text, &mut edits);
+    ensure!(acknowledgement_installed(&modified)?, "Fast 切换回执回读不一致");
+    Ok(modified)
+}
 
 // 认证解析完成后才能区分 Token 和 API key，不能改共享的基础环境。
 fn environment_edit(text: &str) -> Result<Option<Edit>> {
@@ -154,6 +264,89 @@ pub(crate) fn patch_gateway(text: &str) -> Result<String> {
 mod tests {
     use super::super::fast_fixture::GATEWAY;
     use super::*;
+
+    #[test]
+    fn switch_acknowledgement_releases_only_a_stale_local_off_state() {
+        let source = format!("{GATEWAY}{}", concat!(
+            "function update(e,t){let{fastModeState:n,fastModeDisabledReason:r}=e;return t?(",
+            "e.fastModeBeforeOff&&=(e.fastModeState=e.fastModeBeforeOff.state,void 0),",
+            r#"e.fastModeDisabledReason==="sdk_opt_in_required"&&(e.fastModeDisabledReason=void 0)):"#,
+            r#"(e.fastModeBeforeOff??={state:n},e.fastModeState="off",e.fastModeDisabledReason??="sdk_opt_in_required"),"#,
+            "e.fastModeState!==n||e.fastModeDisabledReason!==r}",
+            "async function push(e,t,n,r){await wait(e,t,t.applyFlagSettings({fastMode:n})),",
+            "e.query===t&&update(e,n)&&r.emitSessionUpdated(e)}",
+            "function metadata(e){return{fastModeState:e.fastModeState,fastModeDisabledReason:e.fastModeDisabledReason,",
+            "fastModeOffByCredits:e.fastModeOffByCredits!==void 0,fastModeByAgent:e.fastModeAgentPick??e.fastModePressed,outputStyle:e.outputStyle}}",
+            r#"class Host{async setFastMode(id,value,by="user"){let x=this.sessions.get(id);"#,
+            r#"x.pending&&(x.pending.options.fastMode=value,this.saveSession(x));let{model:m}=x;"#,
+            r#"if(by==="user"?(x.fastModePressed=value,x.fastModePressedModel=m):x.query&&(x.fastModePressed=void 0),!x.query)return}}"#
+        ));
+        let patched = patch_acknowledgement(&source).unwrap();
+        assert!(patch_acknowledgement(&patched).is_err());
+        assert!(acknowledgement_installed(&patched.replace("update(e,n)", "update(e,t)")).is_err());
+        let assertions = r#"
+            const assert=require('node:assert/strict');
+            let type='3p';
+            const t={host:()=>({type})},wait=(_,q,p)=>p;
+            const query={applyFlagSettings:async()=>{}},view={emitSessionUpdated(){}};
+            const base={query,model:'fable',fastModePressedModel:'fable',backend:{},fastModeState:'off',fastModePressed:true};
+            (async()=>{
+                const local={...base};
+                const host=new Host(),saved=[];
+                host.sessions=new Map([['local',local]]);
+                host.saveSession=session=>saved.push(JSON.parse(JSON.stringify(session.sessionSettings)));
+                local.sessionSettings={ultracode:true};
+                await host.setFastMode('local',false);
+                assert.equal(metadata({sessionSettings:saved[0]}).fastModeByAgent,false);
+                assert.equal(metadata({sessionSettings:saved[0],fastModePressed:true}).fastModeByAgent,true);
+                assert.equal(metadata({sessionSettings:saved[0],backend:{remoteTarget:'ssh'}}).fastModeByAgent,undefined);
+                await host.setFastMode('local',true);
+                await host.setFastMode('local',false,'agent');
+                assert.deepEqual(saved,[{ultracode:true,fastMode:false},{ultracode:true}]);
+                await host.setFastMode('local',true);
+                await push(local,query,true,view);
+                assert.equal(local.fastModeState,undefined);
+                await push(local,query,false,view);
+                assert.equal(local.fastModeState,'off');
+                for(const more of [{backend:{remoteTarget:'ssh'}},{fastModePressedModel:'other'},
+                    {fastModeDisabledReason:'preference'},{fastModeOffByCredits:true},{fastModePressed:false},
+                    {query:{}}]){
+                    const current={...base,...more};
+                    await push(current,query,true,view);
+                    assert.equal(current.fastModeState,'off');
+                }
+                type='1p';
+                const firstParty={...base};
+                await push(firstParty,query,true,view);
+                assert.equal(firstParty.fastModeState,'off');
+            })().catch(err=>{console.error(err);process.exitCode=1});
+        "#;
+        let delegated = source.replace(
+            "x.pending&&(x.pending.options.fastMode=value,this.saveSession(x));",
+            concat!(
+                r#"if(!x)throw Error("missing");return handle({saveSession:y=>this.saveSession(y)},x,value,by)}}"#,
+                "async function handle(deps,x,value,by){let{sessionId:key}=x;",
+                "x.pending&&(x.pending.options.fastMode=value,deps.saveSession(x));"
+            )
+        ).replace("!x.query)return}}", "!x.query)return}");
+        assert!(patch_acknowledgement(&delegated.replace("deps.saveSession", "other.saveSession")).is_err());
+        assert!(patch_acknowledgement(&delegated.replace("},x,value,by", "},x,by,value")).is_err());
+        for script in [patched, patch_acknowledgement(&delegated).unwrap()] {
+            let result = std::process::Command::new("node")
+                .args(["-e", &format!("{script}\n{assertions}")]).output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        }
+    }
+
+    #[test]
+    fn host_notice_callback_survives_selection_patch() {
+        let notice = "notice=e=>{let x=this.deps.held(id),r=x&&this.deps.emitHostNoticeRow(x,e);return r&&(x.toldOnceRowUuids??=[]).push(r),x!==void 0},";
+        let source = GATEWAY.replace("sdk={cwd:", &format!("{notice}sdk={{cwd:"));
+        let patched = patch_gateway(&source).unwrap();
+        assert!(patched.contains(notice));
+        assert!(gateway_installed(&patched).unwrap());
+        assert!(patch_gateway(&source.replace("emitHostNoticeRow", "unknown")).is_err());
+    }
 
     #[test]
     fn patched_gateway_keeps_authentication_and_explicit_fast_choices() {

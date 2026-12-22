@@ -1,6 +1,6 @@
 [package]
 name = "claude-plus-plus"
-version = "0.5.18"
+version = "0.5.20"
 edition = "2021"
 license = "AGPL-3.0-only"
 
@@ -35,6 +35,8 @@ uuid = { version = "1", features = ["v4", "v5"] }
 
 [target.'cfg(windows)'.dependencies]
 junction = "1"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tempfile = "3"
 
 [build-dependencies]

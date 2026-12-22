@@ -10,6 +10,7 @@ use regex::{Captures, Regex};
 pub enum Platform {
     Windows,
     Macos,
+    MacosNative,
 }
 
 pub const COMPUTER_USE: u8 = 1;
@@ -43,9 +44,13 @@ const WINDOWS_FIELDS: &[FieldSet] = &[
 ];
 
 impl Platform {
+    pub fn native_fast(self) -> bool {
+        matches!(self, Self::Windows | Self::MacosNative)
+    }
+
     fn fields(self) -> &'static [FieldSet] {
         match self {
-            Platform::Macos => MACOS_FIELDS,
+            Platform::Macos | Platform::MacosNative => MACOS_FIELDS,
             Platform::Windows => WINDOWS_FIELDS,
         }
     }
@@ -70,7 +75,7 @@ macro_rules! rule {
 }
 
 mod fast_gateway;
-pub(super) use fast_gateway::{gateway_installed, patch_gateway};
+pub(super) use fast_gateway::{acknowledgement_installed, gateway_installed, patch_acknowledgement, patch_gateway};
 
 /// 恰好命中一次才可信：零处说明结构已漂移，多处说明骨架太松会误伤。
 /// regex crate 没有反向引用，同一变量的多处出现各自命名，由 aliases 要求同名
@@ -292,7 +297,7 @@ fn patch_config(text: &str, platform: Platform, mask: u8) -> Result<String> {
         return Ok(text.to_owned());
     }
     let joined = fields.join(",");
-    let replacement = if platform == Platform::Macos && !config.expr.starts_with("(()=>") {
+    let replacement = if platform != Platform::Windows && !config.expr.starts_with("(()=>") {
         let local = free_name(&config.expr, &config.arg)?;
         format!(
             "function {}({}){{let {local}={};return{{...{local},{joined}}}}}",
@@ -322,7 +327,7 @@ rule!(
     prewarm_call,
     concat!(
         r"let (?P<result>[\w$]+)=await (?P<function>[\w$]+)\(\);if\((?P<r2>[\w$]+)\.unsupported\)",
-        r#"return this\.spareLog\.note\("unsupported",(?P<r3>[\w$]+)\.unsupported\),\{ok:!1,refusedReason:"unsupported"\};"#
+        r#"return this\.(?:spareLog|deps\.spareLog\(\))\.note\("unsupported",(?P<r3>[\w$]+)\.unsupported\),\{ok:!1,refusedReason:"unsupported"\};"#
     )
 );
 
@@ -345,7 +350,7 @@ pub fn prewarm_uses_rollout(text: &str) -> Result<bool> {
 rule!(
     prewarm_delegate,
     concat!(
-        r"^let (?P<result>[\w$]+)=await (?P<module>[\w$]+)\.(?P<export>[\w$]+)\(\);",
+        r"^let (?P<result>[\w$]+)=await (?P<module>[\w$]+)\.(?P<export>[\w$]+)\((?P<spare>\{forSpare:!0\})?\);",
         r"return (?P<r2>[\w$]+)\.refused\?\{unsupported:(?P<r3>[\w$]+)\.refused\}:",
         r"\{unsupported:void 0,orgLauncher:(?P<r4>[\w$]+)\.orgLauncher\}\}"
     )
@@ -355,6 +360,7 @@ rule!(
 pub struct PrewarmHelper {
     pub file: String,
     pub export: String,
+    pub for_spare: bool,
 }
 
 pub fn prewarm_helper(text: &str) -> Result<Option<PrewarmHelper>> {
@@ -368,7 +374,34 @@ pub fn prewarm_helper(text: &str) -> Result<Option<PrewarmHelper>> {
     }
     ensure!(entry.name("gate").is_none(), "预热门槛同时出现在本地和共享模块");
     let call = only(prewarm_delegate(), tail, &[&["result", "r2", "r3", "r4"]], "预热共享调用")?;
-    Ok(Some(PrewarmHelper { file: module_file(text, &call["module"])?, export: call["export"].to_owned() }))
+    Ok(Some(PrewarmHelper {
+        file: module_file(text, &call["module"])?,
+        export: call["export"].to_owned(),
+        for_spare: call.name("spare").is_some(),
+    }))
+}
+
+rule!(
+    builtin_spare,
+    concat!(
+        r"async function (?P<name>[\w$]+)\(\{onHost:(?P<host>[\w$]+)=!1,forSpare:(?P<spare>[\w$]+)=!1\}=\{\}\)\{",
+        r#"if\((?P<provider>[\w$]+\.[\w$]+)\(\)\.type!=="1p"&&!\((?P<s2>[\w$]+)&&await (?P<ready>[\w$]+)\(\)\)\)return\{refused:"third_party"\};"#,
+        r#"if\(!(?P<h2>[\w$]+)&&await [\w$]+\.[\w$]+\(\)\)return\{refused:"code_mode"\};"#,
+        r"let (?P<policy>[\w$]+);try\{(?P<read>[\w$]+)=await (?P<module>[\w$]+)\.[\w$]+\(\)\}",
+        r#"catch\{return\{refused:"org_launcher"\}\}return (?P<m2>[\w$]+)\.[\w$]+\((?P<check>[\w$]+)\)\?"#,
+        r#"\{refused:"org_launcher"\}:\{refused:void 0,orgLauncher:(?P<out>[\w$]+)\}\}"#,
+        r"async function (?P<r2>[\w$]+)\(\)\{return await (?P<p2>[\w$]+\.[\w$]+)\(\)\.holdsCredentialForStart\(\)&&",
+        r#"await [\w$]+\.[\w$]+\.isResolvedCliAtLeast\("[\w.-]+"\)\}"#,
+    )
+);
+
+pub fn validate_builtin_spare(text: &str, export: &str) -> Result<()> {
+    let caps = only(builtin_spare(), text, &[
+        &["host", "h2"], &["spare", "s2"], &["provider", "p2"], &["ready", "r2"],
+        &["policy", "read", "check", "out"], &["module", "m2"],
+    ], "内置预热检查")?;
+    ensure!(exported_function(text, export, &caps["name"])?, "内置预热导出不一致");
+    Ok(())
 }
 
 fn module_file(text: &str, module: &str) -> Result<String> {
@@ -560,18 +593,41 @@ rule!(
     )
 );
 
+fn catalog_string(text: &str) -> Result<String> {
+    let mut chars = text.chars();
+    let mut quoted = String::from("\"");
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                quoted.push('"');
+                return serde_json::from_str(&quoted).context("官方模型目录转义无效");
+            }
+            '"' => quoted.push_str("\\\""),
+            '\\' => match chars.next().context("官方模型目录转义不完整")? {
+                '\'' => quoted.push('\''),
+                'x' => {
+                    quoted.push_str("\\u00");
+                    for _ in 0..2 {
+                        quoted.push(chars.next().filter(char::is_ascii_hexdigit).context("官方模型目录十六进制转义无效")?);
+                    }
+                }
+                escaped => {
+                    quoted.push('\\');
+                    quoted.push(escaped);
+                }
+            },
+            _ => quoted.push(ch),
+        }
+    }
+    anyhow::bail!("官方模型目录字符串未闭合")
+}
+
 fn fast_catalog_name(text: &str) -> Result<Option<String>> {
     let hits: Vec<_> = fast_catalog().captures_iter(text).collect();
     ensure!(hits.len() <= 1, "官方模型目录不唯一");
     let Some(caps) = hits.first() else { return Ok(None) };
     let start = caps.get(0).context("官方模型目录范围缺失")?.end();
-    let bytes = text.as_bytes();
-    let mut end = start;
-    while end < bytes.len() && bytes[end] != b'\'' {
-        end += if bytes[end] == b'\\' { 2 } else { 1 };
-    }
-    ensure!(end < bytes.len(), "官方模型目录字符串未闭合");
-    let raw = text[start..end].replace("\\'", "'");
+    let raw = catalog_string(&text[start..])?;
     let catalog: serde_json::Value = serde_json::from_str(&raw).context("官方模型目录格式已变化")?;
     let configs = catalog.pointer("/ccd/model_selector_config")
         .and_then(serde_json::Value::as_array).context("官方 Desktop 模型目录缺失")?;
@@ -714,8 +770,10 @@ rule!(
     concat!(
         r"function [\w$]+\((?P<config>[\w$]+),(?P<route>[\w$]+),(?P<options>[\w$]+)\)\{",
         r"let\{thirdParty:(?P<third>[\w$]+)\}=(?P<route2>[\w$]+),[^;]{0,450};return\{[^;]{0,600}?",
-        r#"\.\.\.(?P<third2>[\w$]+)&&\{DISABLE_GROWTHBOOK:"1",\.\.\.(?P<route3>[\w$]+)\.managesProviderRouting&&\{CLAUDE_CODE_MODEL_CATALOG:"0"\},"#,
-        r#"[^;]{0,400}?CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS:[\w$]+==="legacy"\?"":"1"\},"#,
+        r#"\.\.\.(?P<third2>[\w$]+)&&\{DISABLE_GROWTHBOOK:"1",\.\.\.(?P<route3>[\w$]+)\.managesProviderRouting&&"#,
+        r#"(?:\{CLAUDE_CODE_MODEL_CATALOG:"0"\}|\((?P<catalog>[\w$]+)\.modelCatalogFileUrl===void 0\?\{CLAUDE_CODE_MODEL_CATALOG:"0"\}:\{CLAUDE_CODE_MODEL_CATALOG_URL:(?P<url>[\w$]+)\.modelCatalogFileUrl\}\)),"#,
+        r#"[^;]{0,400}?CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS:(?P<beta>[\w$]+)==="legacy"\?"":"1"\},"#,
+        r#"(?:\.\.\.(?P<off>[\w$]+)==="off"&&(?P<workspace>[\w$]+)\.workspace\.toolSearchEnabled===!1&&\{CLAUDE_CODE_MODEL_CAPABILITIES:"-per_turn_effort"\},)?"#,
         r#"(?P<setting>(?:\.\.\.\([^;{}]{1,150}\)&&\{)?CLAUDE_CODE_DISABLE_FAST_MODE:"1"\}?),"#,
         r#"\.\.\.(?P<config2>[\w$]+)\.telemetry\.disableEssential&&\{DISABLE_ERROR_REPORTING:"1"\},"#,
         r"\.\.\.(?P<options2>[\w$]+)\.diagnosticsFile[^;]{0,155}?\[(?P<options3>[\w$]+)\.surface\]",
@@ -730,6 +788,11 @@ fn fast_environment_setting(text: &str) -> Result<(regex::Match<'_>, String)> {
         &["config", "config2"], &["route", "route2", "route3"],
         &["options", "options2", "options3"], &["third", "third2"],
     ], "第三方 Code 默认环境")?;
+    for (optional, required) in [("catalog", "options"), ("url", "options"), ("off", "beta"), ("workspace", "config")] {
+        if let Some(value) = caps.name(optional) {
+            ensure!(value.as_str() == &caps[required], "Fast 默认环境引用了其他变量");
+        }
+    }
     let setting = caps.name("setting").context("Fast 默认环境变量缺失")?;
     let expected = format!(
         r#"...({}.surface!=="code"||!{}.managesProviderRouting)&&{{{FAST_DISABLED}}}"#,
@@ -856,7 +919,7 @@ rule!(
     fast_state,
     concat!(
         r#"(?P<res>[\w$]+)=(?P<pick>[\w$]+)\?\?\((?P<remote>[\w$]+)\?(?P<st>[\w$]+)==="on"\|\|(?P<st2>[\w$]+)==="cooldown":"#,
-        r#"(?P<cred>[\w$]+)\?!1:(?P<added>(?P<local>[\w$]+)&&\["on","off","cooldown"\]\.includes\((?P<st3>[\w$]+)\)\?"#,
+        r#"(?P<cred>[\w$]+)(?:\|\|(?P<extra>[\w$]+))?\?!1:(?P<added>(?P<local>[\w$]+)&&\["on","off","cooldown"\]\.includes\((?P<st3>[\w$]+)\)\?"#,
         r#"(?P<st4>[\w$]+)!=="off":)?(?P<agent>[\w$]+)\?\?\("#,
     )
 );
@@ -910,6 +973,13 @@ fn hook_local(text: &str, state: &Captures, credits: &Captures, agent: &Captures
     let at = state.get(0).unwrap().start();
     let scope = text[..at].rfind("function ").context("Fast 状态所在函数缺失")?;
     let caller = &text[scope..at];
+    if let Some(extra) = state.name("extra") {
+        let check = Regex::new(&format!(
+            r#"(?:,|var ){}=[\w$]+\([^;]{{1,170}}?\)\?[\w$]+\([^;]{{1,60}}?==="extra_usage_disabled"&&"#,
+            regex::escape(extra.as_str())
+        ))?;
+        only(&check, caller, &[], "Fast 额外用量判定")?;
+    }
     let outer = only(fast_bindings(), caller, &[], "Fast 元数据解构")?;
     let call = only(fast_call(), &caller[outer.get(0).unwrap().end()..], &[], "Fast 元数据调用")?;
     ensure!(
@@ -933,6 +1003,7 @@ fn fast_state_parts<'t>(text: &'t str) -> Result<(Captures<'t>, String)> {
         let local = hook_local(text, &state, &credits, &agent)?;
         return Ok((state, local));
     }
+    ensure!(state.name("extra").is_none(), "Fast 额外用量来源不明");
     ensure!(
         credits["cred"] == state["cred"]
             && agent["agent"] == state["agent"]
@@ -1052,7 +1123,15 @@ rule!(
 
 rule!(
     locale_validator,
-    r"function [\w$]+\((?P<arg>[\w$]+)\)\{return (?P<list>[\w$]+)\.includes\((?P<arg2>[\w$]+)\)\}"
+    r"function (?P<name>[\w$]+)\((?P<arg>[\w$]+)\)\{return (?P<list>[\w$]+)\.includes\((?P<arg2>[\w$]+)\)\}"
+);
+
+rule!(
+    locale_combined,
+    concat!(
+        r"function (?P<pseudo>[\w$]+)\((?P<arg>[\w$]+)\)\{return [\w$]+\.includes\((?P<a2>[\w$]+)\)\}",
+        r"function [\w$]+\((?P<input>[\w$]+)\)\{return (?P<validator>[\w$]+)\((?P<i2>[\w$]+)\)\|\|(?P<p2>[\w$]+)\((?P<i3>[\w$]+)\)\}",
+    )
 );
 
 rule!(
@@ -1159,7 +1238,15 @@ fn locale(text: &str) -> Result<Locale> {
                     && caps["arg"] == caps["arg4"]
             })
             .collect();
-        ensure!(validator.len() == 1 && exact.len() == 1, "语言白名单调用路径不唯一");
+        ensure!(validator.len() == 1, "语言白名单入口不唯一");
+        if exact.is_empty() {
+            let check = only(locale_combined(), text, &[
+                &["pseudo", "p2"], &["arg", "a2"], &["input", "i2", "i3"],
+            ], "语言组合校验")?;
+            ensure!(check["validator"] == validator[0]["name"], "语言组合校验引用不一致");
+        } else {
+            ensure!(exact.len() == 1, "语言白名单调用路径不唯一");
+        }
         None
     };
     let patched_lists = lists
@@ -1262,7 +1349,7 @@ pub fn main_mask(text: &str, platform: Platform) -> Result<u8> {
     if fast_main_installed(text)? == Some(true) {
         mask |= FAST_STATUS;
     }
-    if platform == Platform::Windows && text.contains(FAST_DISABLED) {
+    if platform.native_fast() && text.contains(FAST_DISABLED) {
         ensure!(!fast_environment_installed(text)? || mask & FAST_STATUS != 0, "Fast 默认环境缺少原生开关");
     }
     Ok(mask)
@@ -1273,7 +1360,7 @@ pub fn patch_main(text: &str, platform: Platform, mask: u8) -> Result<String> {
     let mut out = patch_config(text, platform, mask)?;
     if mask & FAST_STATUS != 0 {
         out = patch_fast_main(&out)?;
-        if platform == Platform::Windows {
+        if platform.native_fast() {
             out = patch_fast_environment(&out)?;
             ensure!(fast_environment_installed(&out)?, "Fast 默认环境补丁回读不一致");
         }
@@ -1753,6 +1840,52 @@ mod tests {
     }
 
     #[test]
+    fn native_spare_requires_the_exported_credential_and_cli_checks() {
+        let helper = concat!(
+            "async function start({onHost:h=!1,forSpare:s=!1}={}){",
+            r#"if(dep.host().type!=="1p"&&!(s&&await ready()))return{refused:"third_party"};"#,
+            r#"if(!h&&await mode.blocked())return{refused:"code_mode"};"#,
+            r#"let p;try{p=await org.read()}catch{return{refused:"org_launcher"}}"#,
+            r#"return org.blocked(p)?{refused:"org_launcher"}:{refused:void 0,orgLauncher:p}}"#,
+            "async function ready(){return await dep.host().holdsCredentialForStart()&&",
+            r#"await dep.cli.isResolvedCliAtLeast("2.1.347-dev")}exports.t=start;"#
+        );
+        validate_builtin_spare(helper, "t").unwrap();
+        for (from, to) in [("s&&await", "other&&await"), ("exports.t=start", "exports.t=other"),
+            ("dep.host().holds", "dep.other().holds"), ("isResolvedCliAtLeast", "unknown")] {
+            assert!(validate_builtin_spare(&helper.replace(from, to), "t").is_err());
+        }
+    }
+
+    #[test]
+    fn catalog_decodes_javascript_before_json_and_rejects_truncated_escapes() {
+        let raw = catalog_string(r#"{"name":"F\xfcr","label":"\u4e2d","path":"C:\\\\docs","text":"it\'s"}')"#).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json["name"], "Für");
+        assert_eq!(json["label"], "中");
+        assert_eq!(json["path"], r"C:\docs");
+        assert_eq!(json["text"], "it's");
+        for bad in [r"\x1'", r"\xZZ'", r"\u123'", "unfinished"] {
+            assert!(catalog_string(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn default_environment_keeps_catalog_url_and_tool_search_settings() {
+        let input = fast_fixture::ENVIRONMENT
+            .replace(r#"{CLAUDE_CODE_MODEL_CATALOG:"0"}"#,
+                r#"(args.modelCatalogFileUrl===void 0?{CLAUDE_CODE_MODEL_CATALOG:"0"}:{CLAUDE_CODE_MODEL_CATALOG_URL:args.modelCatalogFileUrl})"#)
+            .replace(FAST_DISABLED, &format!(r#"...beta==="off"&&config.workspace.toolSearchEnabled===!1&&{{CLAUDE_CODE_MODEL_CAPABILITIES:"-per_turn_effort"}},{FAST_DISABLED}"#));
+        let patched = patch_fast_environment(&input).unwrap();
+        assert!(fast_environment_installed(&patched).unwrap());
+        assert!(patched.contains("CLAUDE_CODE_MODEL_CATALOG_URL:args.modelCatalogFileUrl"));
+        assert!(patched.contains("config.workspace.toolSearchEnabled"));
+        for key in ["args.modelCatalogFileUrl", "config.workspace.toolSearchEnabled", "beta===\"off\""] {
+            assert!(patch_fast_environment(&input.replacen(key, &format!("other{key}"), 1)).is_err());
+        }
+    }
+
+    #[test]
     fn windows_fast_rejects_mixed_names_missing_or_duplicate_start_paths() {
         use fast_fixture::{ENVIRONMENT, SESSIONS};
         let env = patch_fast_environment(ENVIRONMENT).unwrap();
@@ -1897,6 +2030,12 @@ mod tests {
         let edited = patch_fast_state(input).unwrap();
         assert!(edited.contains(r#"Q?!1:outer&&["on","off","cooldown"].includes(state)"#));
         assert!(fast_state_installed(&edited).unwrap());
+        let combined = input.replace("var {pickedFastMode:q", r#"var z=memo(a,b)?read(a,b,I==="extra_usage_disabled"&&x):a,{pickedFastMode:q"#)
+            .replace("Q?!1:", "Q||z?!1:");
+        let edited = patch_fast_state(&combined).unwrap();
+        assert!(edited.contains(r#"Q||z?!1:outer&&["on","off","cooldown"]"#));
+        assert!(fast_state_installed(&edited).unwrap());
+        assert!(patch_fast_state(&combined.replace("Q||z", "Q||other")).is_err());
         for (expected, wrong) in [
             ("agentPick:A", "agentPick:other"),
             ("creditsOffByMeta:credit", "creditsOffByMeta:other"),
@@ -1953,6 +2092,12 @@ mod tests {
         assert!(patched.contains("function mx(e){return px.includes(e)}"));
         assert!(patch_language(&patched).is_err());
         assert!(language_installed(&source.replace("function mx(e){return px.includes(e)}", "function mx(e){return other.includes(e)}")).is_err());
+        let combined = source.replace("function vx(e){return e&&px.includes(e)?e:void 0}",
+            "function pseudo(e){return testList.includes(e)}function valid(e){return mx(e)||pseudo(e)}");
+        let patched = patch_language(&combined).unwrap();
+        assert!(language_installed(&patched).unwrap());
+        assert!(patched.contains("return mx(e)||pseudo(e)"));
+        assert!(language_installed(&combined.replace("mx(e)||", "other(e)||")).is_err());
     }
 
     #[test]

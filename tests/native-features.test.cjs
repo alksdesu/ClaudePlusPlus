@@ -28,6 +28,16 @@ test('unverified platform selections cannot be applied', () => {
   assert.equal(ui.canApply(v), false);
   assert.equal(ui.selectionSupported(v.draft, ['computerUse']), false);
 });
+test('Desktop managed prewarming has no patch toggle', () => {
+  const v = fixture();
+  v.status.builtinPrewarm = true;
+  v.status.supportedFeatures = v.status.supportedFeatures.filter(key => key !== 'prewarm');
+  const html = ui.renderFeatures(v);
+  assert.match(html, /Desktop 内置/);
+  assert.doesNotMatch(html, /data-native-feature="prewarm"/);
+  assert.equal(ui.canApply(v), true);
+  assert.equal(ui.canApply({ ...v, draft: { ...v.draft, prewarm: true } }), false);
+});
 test('Windows does not require or display signing controls', () => {
   const v = fixture();v.status.installation.requiresSigning = false;v.identity = '';
   assert.equal(ui.canApply(v), true);

@@ -21,7 +21,7 @@ struct Installation {
     binary: PathBuf,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 struct Record {
     schema: u32,
     binary: PathBuf,
@@ -47,7 +47,7 @@ struct Legacy {
     phase: String,
 }
 
-fn root() -> PathBuf {
+pub(crate) fn root() -> PathBuf {
     crate::fastmode::settings_dir().join("promptblock-macos")
 }
 
@@ -250,7 +250,8 @@ fn discover() -> Vec<Installation> {
             if let Some(cli) = crate::fastmode::latest_cli(&data.join(folder).join("claude-code")) {
                 let original = cli.exe_dir.join("claude-real.app/Contents/MacOS/claude");
                 let normal = cli.exe_dir.join("claude.app/Contents/MacOS/claude");
-                let binary = if original.is_file() { original } else { normal };
+                let binary = if normal.is_symlink() && original.is_file() { original } else { normal };
+                if binary.is_symlink() { continue; }
                 found.push(Installation {
                     id: id.into(),
                     kind: kind.into(),
@@ -382,6 +383,151 @@ fn checked_backup(store: &Path, record: &Record) -> Result<PathBuf> {
         "官方应用备份已被修改"
     );
     Ok(binary)
+}
+
+struct Relocation {
+    from: PathBuf,
+    to: PathBuf,
+    original: PathBuf,
+    target: PathBuf,
+    original_hash: String,
+    record: Option<Record>,
+    target_record_exists: bool,
+    created_target_record: bool,
+    exchanged: bool,
+}
+
+fn relocation_paths(moves: &[(PathBuf, PathBuf)]) -> Result<Vec<(PathBuf, PathBuf)>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut seen: Vec<(PathBuf, u64, u64)> = Vec::new();
+    let mut units = Vec::new();
+    for (from, to) in moves {
+        let original = unit(from);
+        let target = unit(to);
+        ensure!(from.strip_prefix(&original)? == to.strip_prefix(&target)?, "CLI 迁移入口不一致");
+        for path in [&original, &target] {
+            let meta = fs::symlink_metadata(path)?;
+            ensure!(!meta.is_symlink(), "CLI 应用路径不允许符号链接");
+            let normalized = path.canonicalize()?;
+            ensure!(seen.iter().all(|(previous, device, inode)| {
+                !normalized.starts_with(previous) && !previous.starts_with(&normalized)
+                    && (meta.dev() != *device || meta.ino() != *inode)
+            }), "CLI 迁移路径重复或重叠：{}", path.display());
+            seen.push((normalized, meta.dev(), meta.ino()));
+        }
+        ensure!(original.is_dir() == target.is_dir(), "CLI 迁移目标类型不一致");
+        units.push((original, target));
+    }
+    Ok(units)
+}
+
+impl Relocation {
+    fn inspect(store: &Path, from: &Path, to: &Path, original: PathBuf, target: PathBuf) -> Result<Self> {
+        verify(&original)?;
+        let digest = hash(from)?;
+        let original_hash = unit_hash(&original)?;
+        let record = read_record(store, from)?;
+        let existing = read_record(store, to)?;
+        if let Some(r) = &record {
+            ensure!(r.phase != "prepared", "CLI 上次操作未完成，请先还原");
+            let (binary_hash, bundle_hash) = if r.phase == "installed" {
+                checked_backup(store, r)?;
+                (&r.modified, &r.modified_unit)
+            } else {
+                (&r.original, &r.original_unit)
+            };
+            ensure!(&digest == binary_hash && &original_hash == bundle_hash,
+                "旧 CLI 与安装记录不符，已保留两份应用");
+        } else {
+            ensure!(legacy(from, &digest)?.is_none(), "请先还原旧版提示词补丁，再迁移启动器");
+            command(Command::new("/usr/bin/codesign").args([
+                "--verify", "--strict", "-R=anchor apple generic and certificate leaf[subject.OU] = \"Q6L2SF6YDW\" and identifier \"com.anthropic.claude-code\"",
+            ]).arg(&original))?;
+        }
+        if let Some(previous) = &existing {
+            ensure!(record.as_ref().is_some_and(|r| {
+                previous == &Record { binary: to.into(), ..r.clone() }
+            }), "目标 CLI 已有不同的恢复记录，拒绝覆盖");
+        }
+        Ok(Self {
+            from: from.into(), to: to.into(), original, target, original_hash, record,
+            target_record_exists: existing.is_some(), created_target_record: false, exchanged: false,
+        })
+    }
+
+    fn rollback(&mut self, store: &Path) -> Result<()> {
+        if self.exchanged {
+            swap(&self.original, &self.target)?;
+            verify(&self.original)?;
+            ensure!(unit_hash(&self.original)? == self.original_hash, "回滚后的 CLI 与迁移前不符");
+            self.exchanged = false;
+        }
+        if self.created_target_record {
+            fs::remove_file(store_path(store, &self.to))?;
+            self.created_target_record = false;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn relocate_many_at<T>(
+    store: &Path, moves: &[(PathBuf, PathBuf)], operation: impl FnOnce() -> Result<T>,
+) -> Result<(T, Vec<String>)> {
+    let _lock = lock(store)?;
+    let units = relocation_paths(moves)?;
+    let mut plans: Vec<_> = moves.iter().zip(units).map(|((from, to), (original, target))| {
+        Relocation::inspect(store, from, to, original, target)
+    }).collect::<Result<_>>()?;
+    let result = (|| -> Result<T> {
+        // 两个路径先保留恢复记录，整批回滚完成后再删本次创建的记录。
+        for plan in &mut plans {
+            if let Some(record) = &plan.record {
+                if !plan.target_record_exists {
+                    save(store, &Record { binary: plan.to.clone(), ..record.clone() })?;
+                    plan.created_target_record = true;
+                }
+            }
+        }
+        for plan in &mut plans {
+            ensure!(unit_hash(&plan.original)? == plan.original_hash, "CLI 在迁移期间被修改");
+            swap(&plan.original, &plan.target)?;
+            plan.exchanged = true;
+            verify(&plan.target)?;
+            ensure!(unit_hash(&plan.target)? == plan.original_hash, "迁移后的 CLI 与原文件不符");
+        }
+        operation()
+    })();
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => {
+            let mut failures = Vec::new();
+            for plan in plans.iter_mut().rev() {
+                if let Err(rollback) = plan.rollback(store) {
+                    failures.push(format!("{}：{rollback:#}", plan.from.display()));
+                }
+            }
+            if failures.is_empty() { return Err(error); }
+            bail!("{error:#}；CLI 迁移回滚未完成，恢复记录已保留：{}", failures.join("；"));
+        }
+    };
+    let mut warnings = Vec::new();
+    for plan in plans {
+        if plan.record.is_some() {
+            if let Err(error) = fs::remove_file(store_path(store, &plan.from)) {
+                warnings.push(format!("迁移已完成，旧提示词记录清理失败（{}）：{error}", plan.from.display()));
+            }
+        }
+    }
+    Ok((value, warnings))
+}
+
+#[cfg(test)]
+fn relocate_at<T>(
+    store: &Path, from: &Path, to: &Path, operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let (value, warnings) = relocate_many_at(store, &[(from.into(), to.into())], operation)?;
+    ensure!(warnings.is_empty(), "{}", warnings.join("；"));
+    Ok(value)
 }
 
 fn describe(install: &Installation, store: &Path) -> Result<InstallStatus> {
@@ -672,6 +818,238 @@ pub fn restore(id: &str) -> Result<String> {
 mod tests {
     use super::*;
 
+    fn relocation_fixture(root: &Path, store: &Path, name: &str) -> (PathBuf, PathBuf, Record) {
+        let from = root.join(format!("{name}-real"));
+        let to = root.join(format!("{name}-launcher"));
+        let backup = store.join(format!("{name}-backup"));
+        fs::copy("/usr/bin/true", &from).unwrap();
+        fs::copy("/usr/bin/false", &backup).unwrap();
+        fs::write(&to, format!("{name}-wrapper")).unwrap();
+        let record = Record {
+            schema: 1, binary: from.clone(), backup: backup.clone(),
+            original: hash(&backup).unwrap(), modified: hash(&from).unwrap(),
+            previous: hash(&backup).unwrap(), original_unit: unit_hash(&backup).unwrap(),
+            modified_unit: unit_hash(&from).unwrap(), phase: "installed".into(),
+            version: "test".into(), applied_at: now_iso(), hits: BTreeMap::new(),
+        };
+        save(store, &record).unwrap();
+        (from, to, record)
+    }
+
+    #[test]
+    fn batch_cli_relocation_rolls_back_all_candidates_and_keeps_existing_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("records");
+        fs::create_dir(&store).unwrap();
+        let (first, first_target, first_record) = relocation_fixture(dir.path(), &store, "first");
+        let (second, second_target, second_record) = relocation_fixture(dir.path(), &store, "second");
+        let existing = Record { binary: second_target.clone(), ..second_record.clone() };
+        save(&store, &existing).unwrap();
+        let existing_bytes = fs::read(store_path(&store, &second_target)).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let moves = [(first.clone(), first_target.clone()), (second.clone(), second_target.clone())];
+        let result = relocate_many_at(&store, &moves, || -> Result<()> {
+            calls.set(calls.get() + 1);
+            assert_eq!(hash(&first_target)?, first_record.modified);
+            assert_eq!(hash(&second_target)?, second_record.modified);
+            bail!("应用更新失败")
+        });
+        assert_eq!(result.unwrap_err().to_string(), "应用更新失败");
+        assert_eq!(calls.get(), 1);
+        for (from, to, record, wrapper) in [
+            (&first, &first_target, &first_record, "first-wrapper"),
+            (&second, &second_target, &second_record, "second-wrapper"),
+        ] {
+            assert_eq!(hash(from).unwrap(), record.modified);
+            assert_eq!(fs::read(to).unwrap(), wrapper.as_bytes());
+            assert!(read_record(&store, from).unwrap().is_some());
+        }
+        assert!(read_record(&store, &first_target).unwrap().is_none());
+        assert_eq!(fs::read(store_path(&store, &second_target)).unwrap(), existing_bytes);
+    }
+
+    #[test]
+    fn batch_cli_relocation_preflights_every_candidate_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("records");
+        fs::create_dir(&store).unwrap();
+        let (first, first_target, first_record) = relocation_fixture(dir.path(), &store, "first");
+        let (second, second_target, _) = relocation_fixture(dir.path(), &store, "second");
+        fs::write(&second, "unrecognized").unwrap();
+        let result = relocate_many_at(&store, &[(first.clone(), first_target.clone()), (second.clone(), second_target.clone())], || -> Result<()> {
+            panic!("预检失败后不应执行回调");
+        });
+        assert!(result.is_err());
+        assert_eq!(hash(&first).unwrap(), first_record.modified);
+        assert_eq!(fs::read(&second).unwrap(), b"unrecognized");
+        for (to, contents) in [(&first_target, b"first-wrapper".as_slice()), (&second_target, b"second-wrapper".as_slice())] {
+            assert_eq!(fs::read(to).unwrap(), contents);
+            assert!(read_record(&store, to).unwrap().is_none());
+        }
+        assert!(read_record(&store, &first).unwrap().is_some());
+        assert!(read_record(&store, &second).unwrap().is_some());
+    }
+
+    #[test]
+    fn batch_cli_relocation_rejects_duplicate_crossed_and_nested_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let third = dir.path().join("third");
+        for path in [&first, &second, &third] { fs::write(path, "unchanged").unwrap(); }
+        for moves in [
+            vec![(first.clone(), first.clone())],
+            vec![(first.clone(), second.clone()), (first.clone(), third.clone())],
+            vec![(first.clone(), second.clone()), (second.clone(), third.clone())],
+        ] {
+            assert!(relocation_paths(&moves).unwrap_err().to_string().contains("重复或重叠"));
+        }
+        let alias = dir.path().join("alias");
+        fs::hard_link(&first, &alias).unwrap();
+        assert!(relocation_paths(&[(first, alias)]).is_err());
+        let outer = dir.path().join("outer.app/Contents/MacOS/claude");
+        let inner = dir.path().join("outer.app/Contents/nested.app/Contents/MacOS/claude");
+        for path in [&outer, &inner] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "unchanged").unwrap();
+        }
+        assert!(relocation_paths(&[(outer, inner)]).unwrap_err().to_string().contains("重复或重叠"));
+    }
+
+    #[test]
+    fn relocation_paths_do_not_resolve_the_wrapper_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("claude-real.app/Contents/MacOS/claude");
+        let to = dir.path().join("claude.app/Contents/MacOS/claude");
+        fs::create_dir_all(from.parent().unwrap()).unwrap();
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy("/usr/bin/true", &from).unwrap();
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &to).unwrap();
+        let units = relocation_paths(&[(from.clone(), to.clone())]).unwrap();
+        assert_eq!(units, vec![(unit(&from), unit(&to))]);
+        let alias = dir.path().join("alias.app");
+        std::os::unix::fs::symlink(unit(&from), &alias).unwrap();
+        assert!(relocation_paths(&[(alias.join("Contents/MacOS/claude"), to)]).is_err());
+    }
+
+    #[test]
+    fn batch_cli_relocation_commits_once_and_all_targets_remain_restorable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("records");
+        fs::create_dir(&store).unwrap();
+        let first = relocation_fixture(dir.path(), &store, "first");
+        let second = relocation_fixture(dir.path(), &store, "second");
+        let existing = Record { binary: second.1.clone(), ..second.2.clone() };
+        save(&store, &existing).unwrap();
+        let existing_bytes = fs::read(store_path(&store, &second.1)).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let moves = [(first.0.clone(), first.1.clone()), (second.0.clone(), second.1.clone())];
+        let (value, warnings) = relocate_many_at(&store, &moves, || {
+            calls.set(calls.get() + 1);
+            Ok("已提交")
+        }).unwrap();
+        assert_eq!(value, "已提交");
+        assert!(warnings.is_empty());
+        assert_eq!(calls.get(), 1);
+        assert_eq!(fs::read(store_path(&store, &second.1)).unwrap(), existing_bytes);
+        for (from, to, record) in [first, second] {
+            assert!(read_record(&store, &from).unwrap().is_none());
+            let installation = Installation { id: "fixture".into(), kind: "fixture".into(), binary: to.clone() };
+            assert_eq!(describe(&installation, &store).unwrap().state, "patched");
+            restore_at(&installation, &store).unwrap();
+            assert_eq!(hash(&to).unwrap(), record.original);
+        }
+    }
+
+    #[test]
+    fn empty_cli_relocation_runs_the_callback_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = std::cell::Cell::new(0);
+        let (value, warnings) = relocate_many_at(dir.path(), &[], || {
+            calls.set(calls.get() + 1);
+            Ok(42)
+        }).unwrap();
+        assert_eq!(value, 42);
+        assert!(warnings.is_empty());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn committed_cli_relocation_reports_cleanup_errors_without_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("records");
+        fs::create_dir(&store).unwrap();
+        let (from, to, record) = relocation_fixture(dir.path(), &store, "first");
+        let source_record = store_path(&store, &from);
+        let (value, warnings) = relocate_many_at(&store, &[(from.clone(), to.clone())], || {
+            fs::remove_file(&source_record)?;
+            fs::create_dir(&source_record)?;
+            Ok("Desktop 已提交")
+        }).unwrap();
+        assert_eq!(value, "Desktop 已提交");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("旧提示词记录清理失败"));
+        assert_eq!(hash(&to).unwrap(), record.modified);
+        assert_eq!(fs::read(&from).unwrap(), b"first-wrapper");
+        assert!(read_record(&store, &to).unwrap().is_some());
+    }
+
+    #[test]
+    fn batch_cli_rollback_continues_after_one_candidate_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("records");
+        fs::create_dir(&store).unwrap();
+        let (first, first_target, first_record) = relocation_fixture(dir.path(), &store, "first");
+        let (second, second_target, _) = relocation_fixture(dir.path(), &store, "second");
+        let result = relocate_many_at(&store, &[(first.clone(), first_target.clone()), (second.clone(), second_target.clone())], || -> Result<()> {
+            fs::remove_file(&second_target)?;
+            bail!("应用更新失败")
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("应用更新失败") && error.contains("回滚未完成"));
+        assert_eq!(hash(&first).unwrap(), first_record.modified);
+        assert_eq!(fs::read(&first_target).unwrap(), b"first-wrapper");
+        assert!(read_record(&store, &first_target).unwrap().is_none());
+        assert!(read_record(&store, &second_target).unwrap().is_some());
+        assert!(read_record(&store, &first).unwrap().is_some());
+        assert!(read_record(&store, &second).unwrap().is_some());
+    }
+
+    #[test]
+    fn cli_relocation_keeps_the_backup_and_rolls_back_failed_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("records");
+        fs::create_dir(&store).unwrap();
+        let from = dir.path().join("real");
+        let to = dir.path().join("launcher");
+        let backup = store.join("backup");
+        fs::copy("/usr/bin/true", &from).unwrap();
+        fs::copy("/usr/bin/false", &backup).unwrap();
+        fs::write(&to, "launcher").unwrap();
+        let record = Record {
+            schema: 1, binary: from.clone(), backup: backup.clone(),
+            original: hash(&backup).unwrap(), modified: hash(&from).unwrap(),
+            previous: hash(&backup).unwrap(), original_unit: unit_hash(&backup).unwrap(),
+            modified_unit: unit_hash(&from).unwrap(), phase: "installed".into(),
+            version: "test".into(), applied_at: now_iso(), hits: BTreeMap::new(),
+        };
+        save(&store, &record).unwrap();
+        let failed = relocate_at(&store, &from, &to, || -> Result<()> {
+            assert_eq!(hash(&to)?, record.modified);
+            bail!("签名失败")
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "签名失败");
+        assert_eq!(fs::read(&to).unwrap(), b"launcher");
+        assert!(read_record(&store, &from).unwrap().is_some());
+        assert!(read_record(&store, &to).unwrap().is_none());
+        relocate_at(&store, &from, &to, || Ok(())).unwrap();
+        assert!(read_record(&store, &from).unwrap().is_none());
+        let target = Installation { id: "fixture".into(), kind: "fixture".into(), binary: to.clone() };
+        assert_eq!(describe(&target, &store).unwrap().state, "patched");
+        restore_at(&target, &store).unwrap();
+        assert_eq!(hash(&to).unwrap(), record.original);
+    }
+
     #[test]
     #[ignore = "需要官方 macOS CLI 副本"]
     fn real_cli_roundtrip() {
@@ -716,10 +1094,22 @@ mod tests {
             assert!(!output.exists());
             copy(&target_unit, &output).unwrap();
         }
+        let installation = if target_unit.file_name().is_some_and(|name| name == "claude-real.app") {
+            let launcher = dir.path().join("claude.app");
+            let binary = binary_in(&launcher, &target).unwrap();
+            fs::create_dir_all(binary.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &binary).unwrap();
+            relocate_at(&store, &target, &binary, || Ok(())).unwrap();
+            let moved = Installation { binary, ..installation };
+            assert_eq!(describe(&moved, &store).unwrap().state, "patched");
+            moved
+        } else {
+            installation
+        };
         restore_at(&installation, &store).unwrap();
-        assert_eq!(hash(&target).unwrap(), before);
+        assert_eq!(hash(&installation.binary).unwrap(), before);
         assert_eq!(hash(&source).unwrap(), before);
-        verify(&target_unit).unwrap();
+        verify(&unit(&installation.binary)).unwrap();
     }
 
     #[test]

@@ -1,17 +1,25 @@
-//! Desktop 19 refuses junctions at private Code paths (PlantDetectedError).
+//! Desktop rejects links at private Code paths on Windows and macOS.
 //! A Code plan never enters the link-based merge or the background watcher.
 use super::{mtime_ms, paths_equal, PoolCombo, PoolKind, UnifyPlan};
 use crate::link;
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 
-const REPARSE_POINT: u32 = 0x400;
+#[cfg(windows)]
+fn linked(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 != 0
+}
+
+#[cfg(target_os = "macos")]
+fn linked(meta: &fs::Metadata) -> bool {
+    meta.is_symlink()
+}
 
 fn plain_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && m.file_attributes() & REPARSE_POINT == 0)
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !linked(&m))
 }
 
 // The profile, pool, account and organization must be real directories. Never copy
@@ -46,16 +54,31 @@ fn legacy_target<'a>(combo: &PoolCombo, combos: &'a [PoolCombo]) -> Option<&'a P
     backed_up.then_some(real.path.as_path())
 }
 
+fn profile_priority(combo: &PoolCombo) -> (u64, bool) {
+    let Some(root) = combo.path.ancestors().nth(3) else { return (0, false) };
+    #[cfg(windows)]
+    { (mtime_ms(&root.join("logs/main.log")), false) }
+    #[cfg(target_os = "macos")]
+    {
+        let log = crate::discovery::profile_log(root);
+        let config = root.join("config.json");
+        let active = fs::symlink_metadata(&config).ok()
+            .filter(|m| m.is_file() && m.len() <= 4 * 1024 * 1024)
+            .and_then(|_| fs::read(&config).ok())
+            .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+            .is_some_and(|v| {
+                v["lastKnownAccountUuid"].as_str() == Some(combo.account_id.as_str())
+                    && v["lastActiveOrgUuid"].as_str() == Some(combo.org_id.as_str())
+            });
+        (mtime_ms(&log), active)
+    }
+}
+
 pub(super) fn plan(combos: &[PoolCombo]) -> Option<UnifyPlan> {
     // Prefer the profile Desktop last used over an inactive, larger store.
     let canonical = combos.iter().filter(|c| real_combo(c)).max_by_key(|c| {
-        let log = c
-            .path
-            .ancestors()
-            .nth(3)
-            .map(|root| root.join("logs/main.log"));
         (
-            log.as_deref().map(mtime_ms).unwrap_or(0),
+            profile_priority(c),
             mtime_ms(&c.path),
             c.session_count,
             c.tombstone_count,
@@ -92,7 +115,7 @@ fn copy_private_tree(source: &Path, dest: &Path) -> Result<()> {
         let to = dest.join(item.file_name());
         let meta = fs::symlink_metadata(&from)?;
         ensure!(
-            meta.file_attributes() & REPARSE_POINT == 0,
+            !linked(&meta),
             "会话目录内含链接，已停止复制"
         );
         if meta.is_dir() {
@@ -116,6 +139,11 @@ fn materialize(combo: &PoolCombo, combos: &[PoolCombo]) -> Result<()> {
     let staged = tempfile::Builder::new()
         .prefix(".claudepp-stage-")
         .tempdir_in(parent)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o700))?;
+    }
     copy_private_tree(source, staged.path())?;
     ensure!(
         legacy_target(combo, combos) == Some(source),
@@ -212,6 +240,33 @@ mod tests {
         assert!(super::super::apply_unify(&after).is_err());
         assert_eq!(repair(&scan(base)).unwrap(), 0);
         assert!(plain_dir(&linked));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_profile_log_and_current_org_take_priority_over_larger_copies() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let support = temp.path().join("Library/Application Support");
+        let log = temp.path().join("Library/Logs/current/main.log");
+        let (old, linked, _) = legacy(&support);
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(log, "active").unwrap();
+        fs::write(support.join("current/config.json"), format!(
+            r#"{{"lastKnownAccountUuid":"{ACC}","lastActiveOrgUuid":"{ORG}"}}"#
+        )).unwrap();
+        assert_eq!(repair(&scan(&support)).unwrap(), 1);
+        let inactive = linked.with_file_name("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+        fs::create_dir(&inactive).unwrap();
+        for dir in [&inactive, &old] {
+            for name in ["local_other.json", "local_extra.json"] {
+                fs::write(dir.join(name), "old").unwrap();
+            }
+        }
+        let after = plan(&scan(&support)).unwrap();
+        assert_eq!(after.canonical.path, linked);
+        assert!(after.to_merge.is_empty());
+        assert_eq!(fs::metadata(&linked).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
     #[test]

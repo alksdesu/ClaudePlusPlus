@@ -106,6 +106,16 @@ pub fn default_roots() -> Vec<UserDataRoot> {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn profile_log(root: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (root.parent(), root.file_name()) {
+        if let Some(library) = parent.parent().filter(|_| parent.ends_with("Application Support")) {
+            return library.join("Logs").join(name).join("main.log");
+        }
+    }
+    root.join("logs/main.log")
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn bundle_version(bundle: &Path, identifier: &str, executable: &str) -> Option<String> {
     let path = bundle.join("Contents/Info.plist");
     if bundle.is_symlink() || bundle.join("Contents").is_symlink() || !fs::symlink_metadata(&path).ok()?.is_file() {
@@ -609,11 +619,11 @@ pub fn scan_combos() -> ComboReport {
 pub fn scan_all() -> DiscoveryReport {
     let ComboReport { roots, combos } = scan_combos();
     // Registration flags must use the same directory as the Desktop list.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let code_plan = crate::unify::plan_unify(&combos, PoolKind::Code);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let code_combos: Vec<_> = code_plan.iter().map(|p| &p.canonical).collect();
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let code_combos: Vec<&PoolCombo> = combos.iter().filter(|c| c.pool == PoolKind::Code).collect();
     let registered = registered_cli_ids(&code_combos);
     let cli_sessions = scan_cli_sessions(&registered);

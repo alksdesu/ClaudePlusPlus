@@ -844,6 +844,8 @@ pub fn restore(id: &str) -> Result<String> {
 
 #[cfg(target_os = "macos")]
 pub use macos::{apply, restore, status};
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{relocate_many_at as with_cli_relocations, root as macos_store};
 
 #[cfg(test)]
 mod tests {

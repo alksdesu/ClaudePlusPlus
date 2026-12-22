@@ -76,7 +76,7 @@ impl WatchState {
     }
 }
 
-/// Merge eligible pools. Windows Code directories never enter the merge plan.
+/// Merge eligible pools. Private Code directories never enter the merge plan.
 pub fn unify_new_combos() -> anyhow::Result<Option<String>> {
     let report = discovery::scan_combos();
     let mut merged = 0usize;

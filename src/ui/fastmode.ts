@@ -1,4 +1,5 @@
 import type { FastModeStatus, RendererState } from "../state";
+import type { NativeStatus } from "./native-features";
 
 const rendererStates: Record<RendererState, { label: string; cls: string }> = {
   patched: { label: "已 patch", cls: "pill-registered" },
@@ -24,17 +25,25 @@ export function rendererPresentation(renderer: FastModeStatus["renderer"], nativ
   return state;
 }
 
-export function fastActions(fm: FastModeStatus, locked: boolean) {
+export function fastActions(fm: FastModeStatus, locked: boolean, status?: NativeStatus | null, identity?: string) {
   const { native, state } = fm.renderer;
   const legacy = fm.wrapper === "deployed" || fm.wrapper === "outdated";
   const installed = state === "patched" || state === "outdated";
   const blocked = locked || !fm.supported;
   if (fm.nativeFast) {
-    const unavailable = blocked || (!installed && state !== "pristine");
+    const mac = fm.msixPath == null;
+    const maintenance = status?.update;
+    const pending = maintenance?.enabled && ["waitingForExit", "restoring", "awaitingUpdate", "waitingForReapply", "applying"].includes(maintenance.phase);
+    const unavailable = blocked || (!installed && state !== "pristine")
+      || (mac && (!status?.supportedFeatures.includes("fastModeStatus") || pending));
+    const canSign = !mac || !!(status?.installation.canInstall
+      && status.installation.identities.some(i => i.fingerprint === identity));
+    const restoreOnly = mac && status?.installation.canRestore && status.selection.fastModeStatus
+      && !Object.entries(status.selection).some(([key, enabled]) => enabled && key !== "fastModeStatus");
     const canRestore = installed || legacy || fm.wrapper === "broken" || fm.settings.installed;
     return {
-      install: { label: state === "outdated" ? "升级 Fast 补丁" : canRestore ? "修复 Fast 补丁" : "安装 Fast 补丁", disabled: unavailable },
-      uninstall: { label: "还原 Fast 补丁", disabled: unavailable || !canRestore },
+      install: { label: state === "outdated" ? "升级 Fast 补丁" : canRestore ? "修复 Fast 补丁" : "安装 Fast 补丁", disabled: unavailable || !canSign },
+      uninstall: { label: "还原 Fast 补丁", disabled: unavailable || !canRestore || (!canSign && !restoreOnly) },
     };
   }
   const label = native

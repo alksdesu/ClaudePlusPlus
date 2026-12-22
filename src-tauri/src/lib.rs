@@ -104,12 +104,12 @@ fn apply_unify_all() -> Result<Vec<UnifyReport>, String> {
 #[tauri::command(async)]
 fn repair_code_dirs() -> Result<usize, String> {
     ensure_desktop_stopped()?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         unify::repair_code_dirs(&discovery::scan_combos().combos).map_err(|e| format!("{e:#}"))
     }
-    #[cfg(not(windows))]
-    Err("仅 Windows 需要修复 Code 会话目录联接".into())
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Err("当前平台不支持修复 Code 会话目录".into())
 }
 
 #[tauri::command(async)]
@@ -434,14 +434,25 @@ fn fastmode_status() -> FastModeStatus {
     fastmode::status()
 }
 
-#[tauri::command(async)]
-fn fastmode_install() -> Result<ActionReport, String> {
-    fastmode::install().map_err(|e| format!("{e:#}"))
+fn change_fast(enabled: bool, identity: Option<String>) -> Result<ActionReport, String> {
+    #[cfg(target_os = "macos")]
+    let result = fastmode::change_with_identity(enabled, identity.as_deref());
+    #[cfg(not(target_os = "macos"))]
+    let result = {
+        let _ = identity;
+        if enabled { fastmode::install() } else { fastmode::uninstall() }
+    };
+    result.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command(async)]
-fn fastmode_uninstall() -> Result<ActionReport, String> {
-    fastmode::uninstall().map_err(|e| format!("{e:#}"))
+fn fastmode_install(identity: Option<String>) -> Result<ActionReport, String> {
+    change_fast(true, identity)
+}
+
+#[tauri::command(async)]
+fn fastmode_uninstall(identity: Option<String>) -> Result<ActionReport, String> {
+    change_fast(false, identity)
 }
 
 #[tauri::command(async)]
@@ -584,7 +595,7 @@ pub fn run() {
             });
 
             let open = MenuItem::with_id(app, "open", "打开 Claude++", true, None::<&str>)?;
-            let rescan_label = if cfg!(windows) { "立即扫描并归一 Cowork" } else { "立即扫描并归一" };
+            let rescan_label = if cfg!(any(windows, target_os = "macos")) { "立即扫描并归一 Cowork" } else { "立即扫描并归一" };
             let rescan = MenuItem::with_id(app, "rescan", rescan_label, true, None::<&str>)?;
             let pause = MenuItem::with_id(app, "pause", "暂停自动守护", true, None::<&str>)?;
             let resume = MenuItem::with_id(app, "resume", "恢复自动守护", true, None::<&str>)?;
