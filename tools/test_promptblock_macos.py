@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 
@@ -28,7 +29,7 @@ def digest(path):
 def session_rows(profile):
     rows = []
     for path in profile.rglob("*.jsonl"):
-        rows.extend(json.loads(line) for line in path.read_text().splitlines())
+        rows.extend(json.loads(line) for line in path.read_text(encoding="utf-8").splitlines())
     return rows
 
 
@@ -42,7 +43,7 @@ def snapshots(rows):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="在隔离目录和本机模拟接口验收 macOS 提示词屏蔽")
+    parser = argparse.ArgumentParser(description="在隔离目录和本机模拟接口验收提示词屏蔽")
     parser.add_argument("--original", required=True, type=Path)
     parser.add_argument("--patched", required=True, type=Path)
     parser.add_argument("--snapshot-type", default="cpp_snapshot_v1")
@@ -55,7 +56,9 @@ def main():
     before = {path: digest(path) for path in (original, patched)}
     results = []
     checks = []
-    with tempfile.TemporaryDirectory(prefix="claudepp-promptblock-test-") as temporary:
+    # Windows 会话路径还会包含工作目录的编码，长前缀可能触及 MAX_PATH。
+    prefix = "cpp-" if os.name == "nt" else "claudepp-promptblock-test-"
+    with tempfile.TemporaryDirectory(prefix=prefix) as temporary:
         probe.ROOT = Path(temporary)
 
         def run(binary, label, source, blocked, **kwargs):
@@ -115,7 +118,7 @@ def main():
     checks.append({"check": "input_binaries_unchanged", "passed": True})
     report = {"requests": results, "checks": checks, "passed": True}
     if options.report:
-        options.report.write_text(json.dumps(report, ensure_ascii=False, indent=2))
+        options.report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"PASS: {len(results)} runtime cases, {len(checks)} integrity checks")
 
 

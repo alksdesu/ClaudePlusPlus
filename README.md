@@ -37,7 +37,7 @@ Desktop 按账号和组织分开存放 Code 会话的元数据。换个渠道或
 
 - 在「功能增强」页勾选并应用，在「备份与恢复」页还原。功能可以任意组合，每次都从官方备份重新生成。
 - 装完要去 Desktop 设置里自己打开对应开关、完成授权。
-- macOS 上若预热显示「Desktop 内置」，由 Desktop 根据凭据、CLI 版本和工作区条件决定是否预热，Claude++ 不会重复安装。
+- Windows 和 macOS 上若预热显示「Desktop 内置」，由 Desktop 根据凭据、CLI 版本和工作区条件决定是否预热，Claude++ 不会重复安装。
 - Windows：应用和还原都要管理员确认；改过的 exe 不再带官方签名，还原后恢复；Desktop 更新后要回来重新应用。Android 模拟器需要本机装好 Android SDK 和模拟器。
 - macOS：需要钥匙串里有效的代码签名身份，不支持 ad-hoc。重签会改变应用身份，可能要重新登录、重新授权。开启「自动维护 Desktop 更新」后，更新装完会自动把功能装回去，新版还没适配的先保持官方原样。
 - macOS 会按代码结构识别新版入口，支持目录和 ASAR 两种资源布局；结构或完整性校验不通过时停止安装，保留官方版本。
@@ -93,7 +93,7 @@ npx tauri build
 
 0.5.14 支持新版 `%LOCALAPPDATA%\Claude-Data\claude_<包发布者>\` 数据目录，同时保留旧版 `Claude-3p` / `Claude` 的发现与还原。会话扫描、存储归一、Fast wrapper、提示词屏蔽共用目录发现；守护线程也会接入运行后新出现的目录。
 
-已针对本机 Desktop `18.35363.2.0`、内置 CLI `2.1.335` 验证原生功能组合、ASAR 完整性和提示词覆写。新版预热函数及共享模块导出按结构识别，组织策略和 launcher 检查保留。详细验证步骤见 [Windows 兼容性验证](docs/windows-compatibility.md)。
+已在 Windows Desktop `19.56994.1.0` 和内置 CLI `2.1.355` 的副本上验证原生功能组合、Fast 开关、内置预热识别和提示词还原。更新后遇到资源为空、注册状态异常或 Cowork 服务指向其他版本时，先完成系统更新再重新检测。详见 [Windows 兼容性验证](docs/windows-compatibility.md)。
 
 ## 免责
 

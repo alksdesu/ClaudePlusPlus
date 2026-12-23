@@ -30,7 +30,6 @@ use serde::Deserialize;
 mod macos;
 #[cfg(target_os = "macos")]
 mod bun;
-#[cfg(target_os = "macos")]
 mod aot;
 
 const MAX_EXE: u64 = 512 * 1024 * 1024;
@@ -225,22 +224,19 @@ fn write_edits(data: &mut [u8], edits: &[PlannedEdit], revert: bool) {
     }
 }
 
-// The signed Windows x64 build shipped with Desktop 19.9903 has one copy
-// of each text. Never infer that layout from a partial match or file name.
 #[cfg(any(test, not(target_os = "macos")))]
 fn windows_edits(data: &[u8]) -> Result<(Vec<PlannedEdit>, BTreeMap<String, usize>)> {
-    use sha2::{Digest, Sha256};
-    const BUILD_345: &str = "80e6fb7edc7adc550fb0845e47e0b260ab1b94bd7a32c12e501966723a0da6e2";
-    if data.len() != 307_703_968 || format!("{:x}", Sha256::digest(data)) != BUILD_345 {
-        return plan_edits(data, NEEDLES);
+    if let Some(build) = aot::identify(data) {
+        return build.plan(data).with_context(|| format!("CLI {} 提示词结构异常", build.version));
     }
-    let profile: Vec<_> = NEEDLES.iter().map(|needle| Needle {
-        min_hits: if needle.text == "tengu_heron_brook" { 2 } else { 1 },
-        ..*needle
-    }).collect();
-    let (edits, hits) = plan_edits(data, &profile)?;
-    ensure!(edits.len() == 15 && hits.len() == 9, "2.1.345 的文本布局与已验证版本不一致");
-    Ok((edits, hits))
+    // 旧版源码构建也有 .bunaot 节，保留双份匹配前需确认还包含源码版本头。
+    let header = &data[..data.len().min(4096)];
+    let is_aot = header.starts_with(b"MZ")
+        && (memchr::memmem::find(header, b".buncode").is_some()
+            || (memchr::memmem::find(header, b".bunaot\0").is_some()
+                && memchr::memmem::find(data, b"// Version: ").is_none()));
+    ensure!(!is_aot && !aot::known_length(data.len()), "CLI 的 AOT 构建未通过校验，保留原样");
+    plan_edits(data, NEEDLES)
 }
 
 /* ---------- journal ---------- */
@@ -688,21 +684,85 @@ fn now_iso() -> String {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn classify(install: &Install, entry: Option<&InstallJournal>) -> (&'static str, Option<String>) {
-    if let Some(problem) = &install.problem {
-        return ("broken", Some(problem.clone()));
-    }
-    let Some(entry) = entry else {
-        return ("pristine", None);
+#[derive(Clone)]
+enum PromptScan {
+    Supported(BTreeMap<String, usize>),
+    Unsupported(String),
+}
+
+#[cfg(not(target_os = "macos"))]
+fn preview(path: &Path) -> Result<PromptScan> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+
+    type Stamp = (u64, SystemTime, Option<SystemTime>);
+    type Cache = BTreeMap<PathBuf, (Stamp, PromptScan)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+
+    let stamp = || -> Result<Stamp> {
+        let meta = fs::metadata(path)?;
+        ensure!(meta.is_file() && meta.len() <= MAX_EXE, "CLI 文件类型或大小异常");
+        Ok((meta.len(), meta.modified()?, meta.created().ok()))
     };
-    if !signature_matches(&install.exe, entry) {
-        return ("updated", Some("exe 已被官方更新覆盖，补丁随旧文件消失".into()));
+    // 界面轮询只缓存命中摘要，实际写入始终重新验证完整文件。
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let before = stamp()?;
+    if let Some((previous, scan)) = cache.get(path) {
+        if *previous == before {
+            return Ok(scan.clone());
+        }
     }
-    match probe_edits(&install.exe, &entry.edits) {
-        Ok(true) => ("patched", None),
-        Ok(false) => ("damaged", Some("补丁位点内容对不上记录，文件可能被外部改过".into())),
-        Err(error) => ("damaged", Some(format!("{error:#}"))),
+    let data = fs::read(path)?;
+    let scan = match windows_edits(&data) {
+        Ok((_, hits)) => PromptScan::Supported(hits),
+        Err(error) => PromptScan::Unsupported(format!("{error:#}")),
+    };
+    ensure!(stamp()? == before && data.len() as u64 == before.0, "扫描期间 CLI 已更新，请刷新");
+    if cache.len() >= 64 {
+        cache.clear();
     }
+    cache.insert(path.to_path_buf(), (before, scan.clone()));
+    Ok(scan)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn describe(install: Install, entry: Option<&InstallJournal>) -> InstallStatus {
+    let mut status = InstallStatus {
+        id: install.id,
+        kind: install.kind,
+        exe_path: install.exe.display().to_string(),
+        cli_version: install.version,
+        state: "broken",
+        applied_at: entry.map(|e| e.applied_at.clone()),
+        segment_hits: BTreeMap::new(),
+        note: install.problem,
+    };
+    if status.note.is_some() {
+        return status;
+    }
+    if let Some(entry) = entry.filter(|e| signature_matches(&install.exe, e)) {
+        status.cli_version = status.cli_version.or_else(|| entry.cli_version.clone());
+        status.segment_hits = entry.segment_hits.clone();
+        (status.state, status.note) = match probe_edits(&install.exe, &entry.edits) {
+            Ok(true) => ("patched", None),
+            Ok(false) => ("damaged", Some("补丁位点内容对不上记录，文件可能被外部改过".into())),
+            Err(error) => ("damaged", Some(format!("{error:#}"))),
+        };
+        return status;
+    }
+    match preview(&install.exe) {
+        Ok(PromptScan::Supported(hits)) => {
+            status.segment_hits = hits;
+            status.state = if entry.is_some() { "updated" } else { "pristine" };
+            status.note = entry.map(|_| "exe 已被官方更新覆盖，补丁随旧文件消失".into());
+        }
+        Ok(PromptScan::Unsupported(reason)) => {
+            status.state = "unsupported";
+            status.note = Some(reason);
+        }
+        Err(error) => status.note = Some(format!("{error:#}")),
+    }
+    status
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -713,17 +773,7 @@ pub fn status() -> Status {
     for install in discover() {
         seen.insert(install.id.clone());
         let entry = journal.installs.get(&install.id);
-        let (state, note) = classify(&install, entry);
-        installs.push(InstallStatus {
-            id: install.id,
-            kind: install.kind,
-            exe_path: install.exe.display().to_string(),
-            cli_version: install.version.or_else(|| entry.and_then(|e| e.cli_version.clone())),
-            state,
-            applied_at: entry.map(|e| e.applied_at.clone()),
-            segment_hits: entry.map(|e| e.segment_hits.clone()).unwrap_or_default(),
-            note,
-        });
+        installs.push(describe(install, entry));
     }
     for (id, entry) in &journal.installs {
         if seen.contains(id) {
@@ -746,7 +796,9 @@ pub fn status() -> Status {
 #[cfg(not(target_os = "macos"))]
 fn ensure_writable(install_id: &str) -> Result<()> {
     ensure!(cfg!(windows), "当前平台未适配提示词屏蔽");
-    if install_id == "bundled" {
+    if install_id == "bundled" || install_id.starts_with("bundled:") {
+        #[cfg(windows)]
+        crate::computer_use::require_stable_package()?;
         ensure!(!crate::procs::any_desktop_running(), "Claude Desktop 正在运行，请先退出再修改自带 CLI");
     }
     Ok(())
@@ -878,6 +930,34 @@ mod tests {
         println!("{version}: {} segments, {} edits, startup and exact restoration passed", hits.len(), edits.len());
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "set CLAUDEPP_TEST_CLI to the original Windows CLI 2.1.355 and install Python"]
+    fn real_cli_prompt_sessions() {
+        let source = PathBuf::from(std::env::var_os("CLAUDEPP_TEST_CLI").expect("CLAUDEPP_TEST_CLI"));
+        let mut data = fs::read(source).unwrap();
+        assert_eq!(aot::identify(&data).unwrap().version, "2.1.355");
+        let (edits, _) = windows_edits(&data).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original/claude.exe");
+        let patched = dir.path().join("patched/claude.exe");
+        fs::create_dir(original.parent().unwrap()).unwrap();
+        fs::create_dir(patched.parent().unwrap()).unwrap();
+        fs::write(&original, &data).unwrap();
+        write_edits(&mut data, &edits, false);
+        fs::write(&patched, &data).unwrap();
+        drop(data);
+        let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/test_promptblock_macos.py");
+        let result = std::process::Command::new("python")
+            .args(["-B", "-X", "utf8"])
+            .arg(probe)
+            .arg("--original").arg(original)
+            .arg("--patched").arg(patched)
+            .current_dir(dir.path())
+            .status().unwrap();
+        assert!(result.success());
+    }
+
     #[test]
     #[cfg(windows)]
     fn custom_npm_prefix_is_deduplicated_and_requires_package_identity() {
@@ -945,6 +1025,46 @@ mod tests {
         journal.installs.insert("npm".into(), entry);
         save_journal_to(&ledger, &journal).unwrap();
         (plain, real, ledger)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prompt_preview_checks_updates_and_does_not_reuse_stale_journal_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (original, patched, journal) = fast_cli_pair(dir.path());
+        let entry = load_journal_from(&journal).installs.remove("bundled").unwrap();
+        let inspect = |exe: &Path, prior: Option<&InstallJournal>| describe(Install {
+            id: "bundled".into(),
+            kind: String::new(),
+            exe: exe.to_owned(),
+            version: None,
+            problem: None,
+        }, prior);
+        assert_eq!(inspect(&patched, Some(&entry)).state, "patched");
+        assert_eq!(inspect(&original, None).state, "pristine");
+        assert_eq!(inspect(&original, None).segment_hits, entry.segment_hits);
+        let mut stale = entry.clone();
+        stale.file_len += 1;
+        stale.segment_hits.clear();
+        assert_eq!(inspect(&original, Some(&stale)).state, "updated");
+        assert_eq!(inspect(&original, Some(&stale)).segment_hits, entry.segment_hits);
+        let mut data = fs::read(&original).unwrap();
+        data[..2].copy_from_slice(b"MZ");
+        data[80..88].copy_from_slice(b".bunaot\0");
+        data.push(0);
+        fs::write(&original, &data).unwrap();
+        for prior in [None, Some(&entry)] {
+            let status = inspect(&original, prior);
+            assert_eq!(status.state, "unsupported");
+            assert!(status.segment_hits.is_empty());
+            assert!(status.note.unwrap().contains("AOT"));
+        }
+        data.extend_from_slice(b"// Version: 2.1.336");
+        assert!(windows_edits(&data).is_ok());
+        data[120..128].copy_from_slice(b".buncode");
+        assert!(windows_edits(&data).is_err());
+        fs::remove_file(&original).unwrap();
+        assert_eq!(inspect(&original, None).state, "broken");
     }
 
     #[cfg(windows)]

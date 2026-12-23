@@ -75,7 +75,9 @@ macro_rules! rule {
 }
 
 mod fast_gateway;
-pub(super) use fast_gateway::{acknowledgement_installed, gateway_installed, patch_acknowledgement, patch_gateway};
+pub(super) use fast_gateway::{
+    acknowledgement_installed, gateway_installed, has_acknowledgement, patch_acknowledgement, patch_gateway,
+};
 
 /// 恰好命中一次才可信：零处说明结构已漂移，多处说明骨架太松会误伤。
 /// regex crate 没有反向引用，同一变量的多处出现各自命名，由 aliases 要求同名
@@ -384,8 +386,9 @@ pub fn prewarm_helper(text: &str) -> Result<Option<PrewarmHelper>> {
 rule!(
     builtin_spare,
     concat!(
-        r"async function (?P<name>[\w$]+)\(\{onHost:(?P<host>[\w$]+)=!1,forSpare:(?P<spare>[\w$]+)=!1\}=\{\}\)\{",
-        r#"if\((?P<provider>[\w$]+\.[\w$]+)\(\)\.type!=="1p"&&!\((?P<s2>[\w$]+)&&await (?P<ready>[\w$]+)\(\)\)\)return\{refused:"third_party"\};"#,
+        r"async function (?P<name>[\w$]+)\(\{onHost:(?P<host>[\w$]+)=!1(?:,forSpare:(?P<spare>[\w$]+)=!1)?\}=\{\}\)\{",
+        r#"if\((?P<provider>[\w$]+\.[\w$]+)\(\)\.type!=="1p"&&(?:!\((?P<s2>[\w$]+)&&await |\((?P<h3>[\w$]+)\|\|!await )"#,
+        r#"(?P<ready>[\w$]+)\(\)\)\)return\{refused:"third_party"\};"#,
         r#"if\(!(?P<h2>[\w$]+)&&await [\w$]+\.[\w$]+\(\)\)return\{refused:"code_mode"\};"#,
         r"let (?P<policy>[\w$]+);try\{(?P<read>[\w$]+)=await (?P<module>[\w$]+)\.[\w$]+\(\)\}",
         r#"catch\{return\{refused:"org_launcher"\}\}return (?P<m2>[\w$]+)\.[\w$]+\((?P<check>[\w$]+)\)\?"#,
@@ -395,13 +398,21 @@ rule!(
     )
 );
 
-pub fn validate_builtin_spare(text: &str, export: &str) -> Result<()> {
+pub fn builtin_prewarm(text: &str, helper: &PrewarmHelper) -> Result<bool> {
+    if !helper.for_spare && !builtin_spare().is_match(text) {
+        validate_prewarm_export(text, &helper.export)?;
+        return Ok(false);
+    }
     let caps = only(builtin_spare(), text, &[
         &["host", "h2"], &["spare", "s2"], &["provider", "p2"], &["ready", "r2"],
         &["policy", "read", "check", "out"], &["module", "m2"],
     ], "内置预热检查")?;
-    ensure!(exported_function(text, export, &caps["name"])?, "内置预热导出不一致");
-    Ok(())
+    ensure!(helper.for_spare == caps.name("spare").is_some(), "内置预热调用参数不一致");
+    if let Some(host) = caps.name("h3") {
+        ensure!(host.as_str() == &caps["host"], "内置预热主机判断不一致");
+    }
+    ensure!(exported_function(text, &helper.export, &caps["name"])?, "内置预热导出不一致");
+    Ok(true)
 }
 
 fn module_file(text: &str, module: &str) -> Result<String> {
@@ -926,12 +937,12 @@ rule!(
 
 rule!(
     fast_credits,
-    r"(?P<cred>[\w$]+)=(?P<local>[\w$]+)&&[\w$]+\?\.fastModeOffByCredits===!0"
+    r"(?P<cred>[\w$]+)=(?P<local>[\w$]+)&&(?P<meta>[\w$]+)\?\.fastModeOffByCredits===!0"
 );
 
 rule!(
     fast_agent,
-    r"(?P<agent>[\w$]+)=(?P<local>[\w$]+)\?[\w$]+\?\.fastModeByAgent:void 0"
+    r"(?P<agent>[\w$]+)=(?P<local>[\w$]+)\?(?P<meta>[\w$]+)\?\.fastModeByAgent:void 0"
 );
 
 // Desktop 19 moved the metadata reads into a hook. Its internal identifiers
@@ -965,11 +976,32 @@ rule!(
     )
 );
 
+rule!(
+    fast_positional_call,
+    concat!(
+        r"^=(?P<name>[\w$]+)\((?P<session>[\w$]+),(?P<meta>[\w$]+),[\w$]+,[\w$]+,[\w$]+,",
+        r"(?P<remote>[\w$]+),(?P<local>[\w$]+),[\w$]+,(?P<reported>[\w$]+)\),",
+    )
+);
+
+fn positional_hook<'t>(text: &'t str, caller: &str, call: &Captures, state: &Captures) -> Result<Captures<'t>> {
+    let signature = Regex::new(&format!(
+        r"function (?P<name>{})\([\w$]+,(?P<meta>[\w$]+),[\w$]+,[\w$]+,[\w$]+,(?P<remote>[\w$]+),(?P<local>[\w$]+),[\w$]+,[\w$]+\)\{{var [\w$]+=[\w$]+\(\d+\),",
+        regex::escape(&call["name"])
+    ))?;
+    let local = format!(r#",{}={}?.type==="local","#, &call["local"], &call["session"]);
+    let reported = format!(
+        r#",{st}={meta}?.fastModeState,{reported}={st}==="on"||{st}==="cooldown","#,
+        st = &state["st"], meta = &call["meta"], reported = &call["reported"]
+    );
+    ensure!(
+        caller.matches(&local).count() == 1 && caller.matches(&reported).count() == 1,
+        "Fast 会话位置参数不一致"
+    );
+    only(&signature, text, &[], "Fast 位置参数函数")
+}
+
 fn hook_local(text: &str, state: &Captures, credits: &Captures, agent: &Captures) -> Result<String> {
-    let hook = only(fast_hook(), text, &[&["arg", "input"]], "Fast 元数据函数")?;
-    let start = hook.get(0).unwrap().end();
-    let end = text[start..].find("}function ").context("Fast 元数据函数未结束")? + start;
-    let inner = only(fast_bindings(), &text[start..end], &[], "Fast 元数据返回值")?;
     let at = state.get(0).unwrap().start();
     let scope = text[..at].rfind("function ").context("Fast 状态所在函数缺失")?;
     let caller = &text[scope..at];
@@ -981,7 +1013,26 @@ fn hook_local(text: &str, state: &Captures, credits: &Captures, agent: &Captures
         only(&check, caller, &[], "Fast 额外用量判定")?;
     }
     let outer = only(fast_bindings(), caller, &[], "Fast 元数据解构")?;
-    let call = only(fast_call(), &caller[outer.get(0).unwrap().end()..], &[], "Fast 元数据调用")?;
+    let invocation = &caller[outer.get(0).unwrap().end()..];
+    let (hook, call) = if let Some(call) = fast_positional_call().captures(invocation) {
+        (positional_hook(text, caller, &call, state)?, call)
+    } else {
+        (
+            only(fast_hook(), text, &[&["arg", "input"]], "Fast 元数据函数")?,
+            only(fast_call(), invocation, &[], "Fast 元数据调用")?,
+        )
+    };
+    let start = hook.get(0).unwrap().end();
+    let end = text[start..].find("}function ").context("Fast 元数据函数未结束")? + start;
+    let body = &text[start..end];
+    let inner = only(fast_bindings(), body, &[], "Fast 元数据返回值")?;
+    if let Some(remote) = hook.name("remote") {
+        ensure!(
+            credits["meta"] == hook["meta"] && agent["meta"] == hook["meta"]
+                && body.matches(&format!(",remoteFastMode:{}}}", remote.as_str())).count() == 1,
+            "Fast 元数据位置参数引用不一致"
+        );
+    }
     ensure!(
         (start..end).contains(&credits.get(0).unwrap().start())
             && (start..end).contains(&agent.get(0).unwrap().start())
@@ -1396,6 +1447,20 @@ pub(super) mod fast_fixture {
         r#"choice=opts.fastMode??sess?.fastModePressed,sdk={cwd:path,model:!skip&&opts.model||m.send||"default","#,
         "managedSettings:policy.settings,settings:{...filtered,...choice!==void 0&&{fastMode:choice},",
         r#"...t.options({cliRunsOnThisHost:remote===void 0,spawnEnv:local,surface:"code"})}};return sdk.settings.fastMode}"#
+    );
+    pub const ACKNOWLEDGEMENT: &str = concat!(
+        "function update(e,t){let{fastModeState:n,fastModeDisabledReason:r}=e;return t?(",
+        "e.fastModeBeforeOff&&=(e.fastModeState=e.fastModeBeforeOff.state,void 0),",
+        r#"e.fastModeDisabledReason==="sdk_opt_in_required"&&(e.fastModeDisabledReason=void 0)):"#,
+        r#"(e.fastModeBeforeOff??={state:n},e.fastModeState="off",e.fastModeDisabledReason??="sdk_opt_in_required"),"#,
+        "e.fastModeState!==n||e.fastModeDisabledReason!==r}",
+        "async function push(e,t,n,r){await wait(e,t,t.applyFlagSettings({fastMode:n})),",
+        "e.query===t&&update(e,n)&&r.emitSessionUpdated(e)}",
+        "function metadata(e){return{fastModeState:e.fastModeState,fastModeDisabledReason:e.fastModeDisabledReason,",
+        "fastModeOffByCredits:e.fastModeOffByCredits!==void 0,fastModeByAgent:e.fastModeAgentPick??e.fastModePressed,outputStyle:e.outputStyle}}",
+        r#"class Host{async setFastMode(id,value,by="user"){let x=this.sessions.get(id);"#,
+        r#"x.pending&&(x.pending.options.fastMode=value,this.saveSession(x));let{model:m}=x;"#,
+        r#"if(by==="user"?(x.fastModePressed=value,x.fastModePressedModel=m):x.query&&(x.fastModePressed=void 0),!x.query)return}}"#
     );
     pub const MODELS: &str = concat!(
         r#"let{model:i,catalog:a,hybrid:o,server:s,primaryId:l,label:u}=n;"#,
@@ -1850,10 +1915,20 @@ mod tests {
             "async function ready(){return await dep.host().holdsCredentialForStart()&&",
             r#"await dep.cli.isResolvedCliAtLeast("2.1.347-dev")}exports.t=start;"#
         );
-        validate_builtin_spare(helper, "t").unwrap();
+        let explicit = PrewarmHelper { file: String::new(), export: "t".to_owned(), for_spare: true };
+        assert!(builtin_prewarm(helper, &explicit).unwrap());
         for (from, to) in [("s&&await", "other&&await"), ("exports.t=start", "exports.t=other"),
             ("dep.host().holds", "dep.other().holds"), ("isResolvedCliAtLeast", "unknown")] {
-            assert!(validate_builtin_spare(&helper.replace(from, to), "t").is_err());
+            assert!(builtin_prewarm(&helper.replace(from, to), &explicit).is_err());
+        }
+        let implicit = helper.replace(",forSpare:s=!1", "").replace("!(s&&await ", "(h||!await ");
+        assert!(builtin_prewarm(&implicit, &explicit).is_err());
+        let local = PrewarmHelper { for_spare: false, ..explicit };
+        assert!(builtin_prewarm(helper, &local).is_err());
+        assert!(builtin_prewarm(&implicit, &local).unwrap());
+        for (from, to) in [("h||!await", "other||!await"), ("!h&&await", "h&&await"),
+            ("holdsCredentialForStart", "unknown"), ("exports.t=start", "exports.t=other")] {
+            assert!(builtin_prewarm(&implicit.replace(from, to), &local).is_err());
         }
     }
 
@@ -2048,6 +2123,35 @@ mod tests {
     }
 
     #[test]
+    fn positional_fast_hook_matches_local_and_remote_arguments_across_scopes() {
+        let source = concat!(
+            "function metadata(ref,meta,key,draft,folder,isRemote,inner,id,on){var cache=memo(31),",
+            "where=ref?null:{selectedFolder:folder,remoteFastMode:isRemote},",
+            "credit=inner&&meta?.fastModeOffByCredits===!0,agent=inner?meta?.fastModeByAgent:void 0;",
+            "return{pickedFastMode:pick,setPickedFastMode:d,heldOff:p,setHeldOff:y,clearEpoch:h,creditsOffByMeta:credit,",
+            "remoteReportId:b,seenRemoteReport:c,setSeenRemoteReport:w,liveRemoteId:a,agentPick:agent}}",
+            r#"function view(){var session=t,outer=session?.type==="local",state=n?.fastModeState,"#,
+            r#"reported=state==="on"||state==="cooldown",extra=memo(a,b)?read(a,b,I==="extra_usage_disabled"&&x):a,"#,
+            "{pickedFastMode:q,setPickedFastMode:J,heldOff:Y,setHeldOff:X,clearEpoch:Z,",
+            "creditsOffByMeta:Q,remoteReportId:D,seenRemoteReport:H,setSeenRemoteReport:m,liveRemoteId:i,agentPick:A}",
+            "=metadata(session,n,u,d,o,E,outer,Z,reported),",
+            r#"result=q??(E?state==="on"||state==="cooldown":Q||extra?!1:A??(pref===null?fallback:pref))}"#
+        );
+        assert!(!fast_state_installed(source).unwrap());
+        let patched = patch_fast_state(source).unwrap();
+        assert!(patched.contains(r#"Q||extra?!1:outer&&["on","off","cooldown"].includes(state)"#));
+        assert!(fast_state_installed(&patched).unwrap());
+        for (from, to) in [
+            ("E,outer", "outer,E"), ("E,outer", "E,other"), ("Z,reported", "Z,other"),
+            ("isRemote,inner", "other,inner"), ("inner?meta", "inner?wrong"), ("ref,meta", "ref,other"),
+            ("session?.type", "other?.type"), ("n?.fastModeState", "other?.fastModeState"),
+            ("=metadata(", "=unknown("), ("credit=inner", "credit=other"),
+        ] {
+            assert!(patch_fast_state(&source.replace(from, to)).is_err(), "{to}");
+        }
+    }
+
+    #[test]
     fn fast_state_only_overrides_local_sessions() {
         assert!(!fast_state_installed(STATE_SOURCE).unwrap());
         let patched = patch_fast_state(STATE_SOURCE).unwrap();
@@ -2208,17 +2312,29 @@ mod tests {
         let prewarm = read("CLAUDEPP_PREWARM");
         let platform = match std::env::var("CLAUDEPP_PLATFORM").as_deref() {
             Ok("macos") => Platform::Macos,
+            Ok("macos-native") => Platform::MacosNative,
             Ok("windows") => Platform::Windows,
             _ => panic!("缺少有效的 CLAUDEPP_PLATFORM"),
         };
         let output = std::env::var_os("CLAUDEPP_PATCH_OUTPUT").map(std::path::PathBuf::from);
         if let Some(dir) = &output { std::fs::create_dir_all(dir).unwrap(); }
+        let rollout = prewarm_uses_rollout(&prewarm).unwrap();
         for mask in 0..=platform.supported() {
+            if !rollout && mask & PREWARM != 0 { continue; }
             let patched = patch_main(&main, platform, mask).unwrap();
             assert_eq!(main_mask(&patched, platform).unwrap(), mask);
             assert_eq!(patched == main, mask == 0);
             if let Some(dir) = &output { std::fs::write(dir.join(format!("main-{mask}.cjs")), &patched).unwrap(); }
         }
+        let (name, gate) = match prewarm_helper(&prewarm).unwrap() {
+            Some(helper) => {
+                let path = std::path::PathBuf::from(std::env::var_os("CLAUDEPP_PREWARM").unwrap());
+                let source = std::fs::read_to_string(path.parent().unwrap().join(&helper.file)).unwrap();
+                if builtin_prewarm(&source, &helper).unwrap() { return; }
+                (helper.file, source)
+            }
+            None => ("prewarm.cjs".into(), prewarm.clone()),
+        };
         if let Some(name) = prewarm_claim_helper(&prewarm).unwrap() {
             let path = std::path::PathBuf::from(std::env::var_os("CLAUDEPP_PREWARM").unwrap());
             let source = std::fs::read_to_string(path.parent().unwrap().join(&name)).unwrap();
@@ -2227,15 +2343,6 @@ mod tests {
             assert!(prewarm_claim_installed(&patched).unwrap());
             if let Some(dir) = &output { std::fs::write(dir.join(name).with_extension("cjs"), patched).unwrap(); }
         }
-        let (name, gate) = match prewarm_helper(&prewarm).unwrap() {
-            Some(helper) => {
-                let path = std::path::PathBuf::from(std::env::var_os("CLAUDEPP_PREWARM").unwrap());
-                let source = std::fs::read_to_string(path.parent().unwrap().join(&helper.file)).unwrap();
-                validate_prewarm_export(&source, &helper.export).unwrap();
-                (helper.file, source)
-            }
-            None => ("prewarm.cjs".into(), prewarm),
-        };
         let patched = patch_prewarm(&gate).unwrap();
         assert!(!prewarm_installed(&gate).unwrap());
         assert!(prewarm_installed(&patched).unwrap());

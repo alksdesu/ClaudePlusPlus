@@ -181,6 +181,33 @@ test('native Fast edits stay disabled while detection is incomplete or Desktop i
 });
 const refreshFunctions = mainAst.statements.filter(n => ts.isFunctionDeclaration(n) && ['refreshNative', 'refreshFastMode'].includes(n.name?.text)).map(n => n.getText(mainAst)).join('\n');
 const refreshCode = ts.transpileModule(refreshFunctions + '\nglobalThis.refreshUnderTest = refreshNative;', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+test('pending package registration blocks Fast controls and shows the Windows diagnostic', () => {
+  const { fm, ui } = packedWindows();
+  fm.supported = false;
+  fm.renderer = { native: true, state: 'unreadable', missingAnchors: ['app.asar 为 0 字节'] };
+  const html = ui.renderUnderTest();
+  assert.match(html, /app\.asar 为 0 字节/);
+  assert.doesNotMatch(html, /data-action="fastmode-(install|uninstall)"/);
+});
+test('a pending prewarm choice is removed when a new package manages it', async () => {
+  const { state, ui, fm } = packedWindows();
+  state.nativeDraft.prewarm = true;
+  Object.assign(ui, {
+    render() {},
+    selectionChanged(a, b) { return Object.keys(a).some(key => a[key] !== b[key]); },
+    async invoke(command) {
+      if (command === 'fastmode_status') return fm;
+      return { builtinPrewarm: true, selection: { prewarm: false, fastModeStatus: false, chinese: false },
+        installation: { identities: [], appPath: 'new-package' } };
+    },
+  });
+  vm.runInNewContext(refreshCode, ui);
+  await ui.refreshUnderTest();
+  assert.equal(state.nativeDraft.prewarm, false);
+  assert.equal(state.nativeDraft.chinese, true);
+  assert.equal(state.nativeDirty, true);
+  assert.equal(state.nativeConfirm, false);
+});
 test('native rescans also refresh Fast status after install, removal and errors', async () => {
   const state = { nativeScanning: false, nativeDirty: false, signingIdentity: '', fastmode: { renderer: { state: 'pristine' } } };
   let rendererState = 'patched', failNative = false, failFast = false;

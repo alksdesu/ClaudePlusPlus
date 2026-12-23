@@ -111,6 +111,8 @@ export function renderFeatures(v: FeatureView): string {
   const chosen = selectedNames(v.draft, v.status?.platform);
   return `<div class="view feature-view"><div class="page-head"><div><div class="eyebrow">NATIVE FEATURES</div><h1>原生能力，按需组合</h1><p class="lead">勾选要装的功能，一次应用。改动前会完整备份，随时能还原。</p></div><button class="btn btn-secondary" data-action="native-refresh" ${v.busy || v.scanning ? "disabled" : ""}>${v.scanning ? "正在检测…" : "重新检测"}</button></div>
     ${v.error ? `<div class="banner banner-error" role="alert">${esc(v.error)}</div>` : ""}
+    ${!v.error && native?.message && ["unsupported", "changed", "recovery", "unmanaged"].includes(native.state)
+      ? `<div class="banner banner-error" role="alert">${esc(native.message)}</div>` : ""}
     ${v.result ? `<div class="banner" role="status">${esc(v.result)}</div>` : ""}
     ${native?.running ? '<div class="banner">Desktop 开着，应用前请先退出。</div>' : ""}
     ${renderDesktopUpdate(v.status?.update ?? null, v.busy || v.scanning)}

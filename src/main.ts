@@ -1099,7 +1099,8 @@ function renderFastMode(): string {
     return `<div class="view">${head}<div class="empty-note">Fast Mode 状态读取失败，请重新扫描</div></div>`;
   }
   if (!fm.supported) {
-    return `<div class="view">${head}<div class="banner">当前系统不支持。</div></div>`;
+    const reason = fm.renderer.missingAnchors.join("、") || "当前系统不支持。";
+    return `<div class="view">${head}<div class="banner" role="alert">${esc(reason)}</div></div>`;
   }
   const runningNote = running
     ? '<div class="banner banner-error">Desktop 开着，请先退出再安装或还原</div>'
@@ -1389,6 +1390,11 @@ async function refreshNative() {
   render();
   try {
     const result = await invoke<NativeStatus>("native_features_status");
+    if (state.nativeDirty && result.builtinPrewarm && state.nativeDraft.prewarm) {
+      state.nativeDraft.prewarm = false;
+      state.nativeConfirm = false;
+    }
+    if (state.native?.installation.appPath !== result.installation.appPath) state.nativeConfirm = false;
     if (state.nativeDirty && state.fastmode?.nativeFast && state.native && state.native.selection.fastModeStatus !== result.selection.fastModeStatus) {
       state.nativeDraft.fastModeStatus = result.selection.fastModeStatus;
       state.nativeConfirm = false;

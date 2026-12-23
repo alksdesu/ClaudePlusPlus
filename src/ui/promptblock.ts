@@ -46,6 +46,7 @@ function installCard(install: PromptBlockInstall, busy: boolean, desktopRunning:
   const disabled = busy || blocked ? "disabled" : "";
   const canApply = applyTargets([install]).length > 0;
   const canRestore = install.appliedAt !== null;
+  const previous = canRestore && install.state !== "patched" && install.state !== "legacy";
   return `<div class="card" data-install="${esc(install.id)}">
     <div class="card-title">
       <span>${esc(install.kind)}</span>
@@ -55,7 +56,9 @@ function installCard(install: PromptBlockInstall, busy: boolean, desktopRunning:
       <span>版本 <span class="mono">${esc(install.cliVersion ?? "—")}</span></span>
       <span class="mono">${esc(install.exePath)}</span>
       ${hitTotal ? `<span>已识别 ${Object.keys(install.segmentHits).length} 类提示词，共 ${hitTotal} 处文本</span>` : ""}
-      ${install.state === "legacy" ? "<span>当前已安装 heron 屏蔽，其他已识别项目可通过升级应用。</span>" : install.appliedAt ? `<span>屏蔽于 ${esc(install.appliedAt)}${hitTotal ? `，覆写 ${hitTotal} 处` : ""}</span>` : ""}
+      ${install.state === "legacy" ? "<span>当前已安装 heron 屏蔽，其他已识别项目可通过升级应用。</span>" : ""}
+      ${previous && install.appliedAt ? `<span>旧记录时间 ${esc(install.appliedAt)}</span>` : ""}
+      ${install.state === "patched" && install.appliedAt ? `<span>屏蔽于 ${esc(install.appliedAt)}${hitTotal ? `，覆写 ${hitTotal} 处` : ""}</span>` : ""}
       ${install.note ? `<span>${esc(install.note)}</span>` : ""}
       ${blocked ? "<span>Desktop 开着，先退出才能改这份 CLI</span>" : ""}
     </div>
@@ -110,6 +113,7 @@ export function renderPromptBlock(state: AppState): string {
       <div class="card"><div class="card-meta">
         <span>各版本包含的提示词不同，以安装卡片识别出的项目为准。</span>
         ${status.platform === "macos" ? "<span>macOS 会备份完整 CLI 应用并重新签名。重新启动会话后生效，旧提示词快照会重新生成。CLI 2.1.345 / 2.1.354 每次恢复会话都会重建提示词快照，聊天消息保留。</span>" : ""}
+        ${status.platform === "windows" && status.installs.some(i => i.cliVersion === "2.1.355" && Object.keys(i.segmentHits).length > 0) ? "<span>Windows CLI 2.1.355 应用补丁后，每次恢复会话都会重建提示词快照，原有聊天消息保留。</span>" : ""}
         <span>finishing_work、willow_tern 等行为引导段和重试、续写等管线消息不动。</span>
         <span>CLI 或 Desktop 更新后补丁随旧文件消失，回这页重新应用即可。</span>
       </div></div>

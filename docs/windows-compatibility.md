@@ -1,3 +1,24 @@
+# Windows Desktop 19.56994.1.0 / CLI 2.1.355
+
+Claude++ 0.5.21 在官方包副本上验证了 Computer Use、中文、Android 模拟器和 Fast Mode 的组合安装与逐字节还原。预热显示「Desktop 内置」，由 Desktop 自行检查凭据、CLI 版本、工作区和组织策略。旧版 19.9903.1 和 18.35363.2 仍可使用原来的五项组合。
+
+## 更新后无法启动
+
+Windows 有时会延迟注册已下载的新包。即使应用状态显示正常，旧程序也可能仍被系统启动。先保存工作，退出 Desktop，完成官方更新后再重新检测。若 Cowork 服务仍占用旧版，可以在保存其他工作后重启 Windows。保留会话目录和原始备份。
+
+管理器交叉检查注册信息、程序版本、资源文件和正在运行的 Cowork 服务路径。同版后台服务可以继续运行。若发现部分部署、版本冲突或空资源，暂停修改并显示原因。管理员确认后会再次核对目标，禁止把旧版文件还原到新包。管理器不会主动停止服务或代替 Windows 完成注册。
+
+## Fast 和提示词
+
+- Fast 支持新版按位置传参的模型菜单和网关环境清理流程。SDK 确认切换后再同步会话状态。保留手动关闭、组织策略、额度限制和远程会话的默认行为。实际回复速度查 `message.usage.speed`。
+- Windows x64 CLI 2.1.355 依据文件长度和完整 SHA-256 识别。已验证 9 组、16 处文本以及 1 处快照标记。恢复会话时重新生成提示词快照，保留旧聊天消息。2.1.345 沿用 15 处旧记录。未知 AOT 构建只报告不支持。
+- 设置 `CLAUDEPP_TEST_CLI` 指向官方 `claude.exe`，在仓库根目录执行下面的测试。需要 Node 和 Python，建议使用较短的临时目录。会话验证使用隔离配置、测试凭据和本机回环地址。
+
+```powershell
+node --test tools/test-fast-gateway.cjs
+cargo test --manifest-path src-tauri/Cargo.toml --release --locked --lib promptblock::tests::real_cli_prompt_ -- --ignored --nocapture --test-threads=1
+```
+
 # Windows Desktop 19.9903.1.0 / CLI 2.1.345
 
 ## Fast Mode 升级

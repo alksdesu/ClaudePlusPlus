@@ -9,7 +9,8 @@ rule!(
 rule!(
     resolved_env,
     concat!(
-        r"return (?P<env>[\w$]+)\.CLAUDE_CODE_HOST_SESSION_ID=[\w$]+,delete (?P<clean>[\w$]+)\[[\w$]+\.[\w$]+\],",
+        r"return (?P<env>[\w$]+)\.CLAUDE_CODE_HOST_SESSION_ID=[\w$]+,delete (?P<clean>[\w$]+)\[(?P<module>[\w$]+)\.(?P<key>[\w$]+)\],",
+        r"(?:delete (?P<second>[\w$]+)\[(?P<module2>[\w$]+)\.(?P<key2>[\w$]+)\],)?",
         r"\{env:(?P<returned>[\w$]+),secrets:[\w$]+,epochAtStart:[\w$]+,identityAtIssue:[\w$]+,startedFor:[\w$]+,",
         r"orgSignIn:[\w$]+,hostAuthoredEnvKeys:(?P<keys>[\w$]+),credentialEnvKeys:[\w$]+,laidByCredential:Object\.keys\("
     )
@@ -143,6 +144,10 @@ pub(crate) fn acknowledgement_installed(text: &str) -> Result<bool> {
     Ok(acknowledgement_edits(text)?.is_empty())
 }
 
+pub(crate) fn has_acknowledgement(text: &str) -> bool {
+    acknowledgement().is_match(text) && user_choice().is_match(text) && session_choice().is_match(text)
+}
+
 pub(crate) fn patch_acknowledgement(text: &str) -> Result<String> {
     let mut edits = acknowledgement_edits(text)?;
     ensure!(!edits.is_empty(), "Fast 切换回执已更新");
@@ -160,6 +165,12 @@ fn environment_edit(text: &str) -> Result<Option<Edit>> {
         &[&["env", "clean", "returned"]],
         "Code 会话环境返回值",
     )?;
+    if let Some(second) = tail.name("second") {
+        ensure!(
+            second.as_str() == &tail["env"] && tail["module"] == tail["module2"] && tail["key"] != tail["key2"],
+            "Code 会话环境清理字段不一致"
+        );
+    }
     let at = tail.get(0).unwrap().start();
     ensure!(
         provider.get(0).unwrap().end() < at && provider["env"] == tail["env"],
@@ -262,25 +273,12 @@ pub(crate) fn patch_gateway(text: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fast_fixture::GATEWAY;
+    use super::super::fast_fixture::{ACKNOWLEDGEMENT, GATEWAY};
     use super::*;
 
     #[test]
     fn switch_acknowledgement_releases_only_a_stale_local_off_state() {
-        let source = format!("{GATEWAY}{}", concat!(
-            "function update(e,t){let{fastModeState:n,fastModeDisabledReason:r}=e;return t?(",
-            "e.fastModeBeforeOff&&=(e.fastModeState=e.fastModeBeforeOff.state,void 0),",
-            r#"e.fastModeDisabledReason==="sdk_opt_in_required"&&(e.fastModeDisabledReason=void 0)):"#,
-            r#"(e.fastModeBeforeOff??={state:n},e.fastModeState="off",e.fastModeDisabledReason??="sdk_opt_in_required"),"#,
-            "e.fastModeState!==n||e.fastModeDisabledReason!==r}",
-            "async function push(e,t,n,r){await wait(e,t,t.applyFlagSettings({fastMode:n})),",
-            "e.query===t&&update(e,n)&&r.emitSessionUpdated(e)}",
-            "function metadata(e){return{fastModeState:e.fastModeState,fastModeDisabledReason:e.fastModeDisabledReason,",
-            "fastModeOffByCredits:e.fastModeOffByCredits!==void 0,fastModeByAgent:e.fastModeAgentPick??e.fastModePressed,outputStyle:e.outputStyle}}",
-            r#"class Host{async setFastMode(id,value,by="user"){let x=this.sessions.get(id);"#,
-            r#"x.pending&&(x.pending.options.fastMode=value,this.saveSession(x));let{model:m}=x;"#,
-            r#"if(by==="user"?(x.fastModePressed=value,x.fastModePressedModel=m):x.query&&(x.fastModePressed=void 0),!x.query)return}}"#
-        ));
+        let source = format!("{GATEWAY}{ACKNOWLEDGEMENT}");
         let patched = patch_acknowledgement(&source).unwrap();
         assert!(patch_acknowledgement(&patched).is_err());
         assert!(acknowledgement_installed(&patched.replace("update(e,n)", "update(e,t)")).is_err());
@@ -346,6 +344,18 @@ mod tests {
         assert!(patched.contains(notice));
         assert!(gateway_installed(&patched).unwrap());
         assert!(patch_gateway(&source.replace("emitHostNoticeRow", "unknown")).is_err());
+    }
+
+    #[test]
+    fn gateway_requires_distinct_cleanup_keys_from_the_same_session_module() {
+        let source = GATEWAY.replace("delete env[U.E],", "delete env[U.E],delete env[U.F],");
+        let patched = patch_gateway(&source).unwrap();
+        assert!(patched.contains("delete env[U.E],delete env[U.F],"));
+        assert!(gateway_installed(&patched).unwrap());
+        for change in ["other[U.F]", "env[V.F]", "env[U.E]", "env[U.F],delete env[U.G]"] {
+            assert!(patch_gateway(&source.replace("env[U.F]", change)).is_err());
+            assert!(gateway_installed(&patched.replace("env[U.F]", change)).is_err());
+        }
     }
 
     #[test]

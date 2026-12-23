@@ -50,14 +50,10 @@ pub fn status() -> Result<NativeStatus> {
     if installation.state == "installed" || installation.state == "upgradeAvailable" {
         selection = super::macos::selection_at(std::path::Path::new(&installation.app_path))?;
     }
-    #[cfg(windows)]
-    if matches!(installation.state.as_str(), "installed" | "available" | "upgradeAvailable") {
-        selection = super::windows::selection_at()?;
-    }
     let mut supported = Vec::new();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     let mut builtin_prewarm = false;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let builtin_prewarm = false;
     if installation.supported
         && !matches!(
@@ -74,9 +70,11 @@ pub fn status() -> Result<NativeStatus> {
                 supported.extend(EXTENDED.into_iter().filter(|k| *k != "prewarm" || available.patches.prewarm).map(String::from));
             }
         }
-        // Windows 不靠逐版本记录，结构认不出时上面的状态就已经是 unsupported
         #[cfg(windows)]
-        supported.extend(EXTENDED.map(String::from));
+        {
+            (selection, builtin_prewarm) = super::windows::native_features(&installation)?;
+            supported.extend(EXTENDED.into_iter().filter(|key| *key != "prewarm" || !builtin_prewarm).map(String::from));
+        }
     }
     Ok(NativeStatus {
         installation,

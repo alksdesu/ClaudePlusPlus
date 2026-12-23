@@ -49,7 +49,7 @@ def run(binary, label, source, model="claude-opus-5-5", profile=None, resume=Non
     thread.start()
     config = ROOT / ('profile-' + (profile or label))
     config.mkdir(exist_ok=True)
-    value = json.loads((config / '.claude.json').read_text()) if (config / '.claude.json').exists() else {'hasCompletedOnboarding': True, 'theme': 'dark', 'clientDataCache': {}, 'cachedGrowthBookFeatures': {}}
+    value = json.loads((config / '.claude.json').read_text(encoding='utf-8')) if (config / '.claude.json').exists() else {'hasCompletedOnboarding': True, 'theme': 'dark', 'clientDataCache': {}, 'cachedGrowthBookFeatures': {}}
     for kind in ['clientDataCache', 'cachedGrowthBookFeatures']:
         for key in ['tengu_heron_brook', 'tengu_brook_heron']:
             value.setdefault(kind, {}).pop(key, None)
@@ -57,7 +57,14 @@ def run(binary, label, source, model="claude-opus-5-5", profile=None, resume=Non
         value['clientDataCache' if source == 'client_data' else 'cachedGrowthBookFeatures'][remote_key] = remote_value
     (config / '.claude.json').write_text(json.dumps(value))
     (config / 'settings.json').write_text('{}')
-    env = {k: v for k, v in os.environ.items() if not k.startswith(('ANTHROPIC_', 'CLAUDE_', 'DISABLE_', 'BUN_', 'OTEL_', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'))}
+    if os.name == 'nt':
+        keep = ('SystemRoot', 'ComSpec', 'WINDIR', 'PATH', 'PATHEXT', 'SystemDrive', 'PROCESSOR_ARCHITECTURE')
+        env = {key: os.environ[key] for key in keep if key in os.environ}
+        env.update(dict.fromkeys(('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TMP', 'TEMP', 'TMPDIR'), str(ROOT)))
+        env.update(dict.fromkeys(('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'), f'http://127.0.0.1:{server.server_port}'))
+        env.update(NO_PROXY='127.0.0.1,localhost', DISABLE_AUTOUPDATER='1', DISABLE_TELEMETRY='1')
+    else:
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('ANTHROPIC_', 'CLAUDE_', 'DISABLE_', 'BUN_', 'OTEL_', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'))}
     env.update({'CLAUDE_CONFIG_DIR': str(config), 'CLAUDE_SECURESTORAGE_CONFIG_DIR': str(config), 'ANTHROPIC_API_KEY': 'sk-ant-api03-not-a-real-key-CPP-probe', 'ANTHROPIC_BASE_URL': f'http://127.0.0.1:{server.server_port}', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1', 'CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF': '1', 'CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL': '1', 'CLAUDE_CODE_DISABLE_AUTO_MEMORY': '1', 'CLAUDE_CODE_ENTRYPOINT': entrypoint})
     command = [str(binary), '-p', 'Reply OK.', '--output-format', 'json', '--model', model, '--max-turns', '1', '--setting-sources', 'user', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--no-session-persistence']
     if extra_env:
@@ -69,7 +76,7 @@ def run(binary, label, source, model="claude-opus-5-5", profile=None, resume=Non
     if resume:
         command += ['--resume', resume]
     try:
-        p = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=70)
+        p = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, encoding='utf-8', timeout=70)
         parsed = json.loads(p.stdout) if p.returncode == 0 and p.stdout.strip().startswith('{') else {}
         result = {'label': label, 'source': source, 'exit': p.returncode, 'requests': requests, 'session_id': parsed.get('session_id'), 'result': parsed.get('result'), 'stderr': p.stderr[-300:], 'elapsed': round(time.monotonic() - started, 3)}
     except subprocess.TimeoutExpired as e:

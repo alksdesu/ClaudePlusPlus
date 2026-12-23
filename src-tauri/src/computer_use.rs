@@ -55,7 +55,17 @@ pub use macos::{apply_copy, install, install_copy, restore, restore_copy, status
 #[cfg(windows)]
 pub use rules::installed_fast_state;
 #[cfg(windows)]
-pub(crate) use windows::{packed_fast_state, set_packed_fast};
+pub(crate) use windows::{packed_fast_state, registered_package, set_packed_fast, RegisteredPackage};
+
+#[cfg(windows)]
+pub(crate) fn require_stable_package() -> anyhow::Result<RegisteredPackage> {
+    let package = registered_package()?.ok_or_else(|| anyhow::anyhow!("未找到 Claude Desktop MSIX 包"))?;
+    if let Some(issue) = &package.issue {
+        anyhow::bail!("{issue}");
+    }
+    Ok(package)
+}
+
 #[cfg(windows)]
 pub use windows::{
     apply_copy, elevated_entry, install, install_copy, restore, restore_copy, status, status_copy,

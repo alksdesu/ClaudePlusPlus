@@ -42,3 +42,16 @@ test('signing details are limited to macOS', () => {
   state.promptblock.platform = 'macos';
   assert.match(ui.renderPromptBlock(state), /重新签名/);
 });
+
+test('a new Windows build shows preview hits separately from a previous installation', () => {
+  const item = { ...install('bundled', 'updated'), cliVersion: '2.1.355', appliedAt: 'previous', segmentHits: { a: 15, b: 1 } };
+  const state = { busy: false, running: [], promptblock: { supported: true, platform: 'windows', installs: [item] } };
+  const html = ui.renderPromptBlock(state);
+  assert.match(html, /旧记录时间 previous/);
+  assert.match(html, /共 16 处文本/);
+  assert.doesNotMatch(html, /覆写 16 处|屏蔽于 previous/);
+  assert.match(html, /恢复会话都会重建提示词快照/);
+  item.state = 'unsupported';
+  item.segmentHits = {};
+  assert.doesNotMatch(ui.renderPromptBlock(state), /恢复会话都会重建提示词快照|data-action="promptblock-apply"/);
+});

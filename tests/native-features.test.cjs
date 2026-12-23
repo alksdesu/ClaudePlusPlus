@@ -43,6 +43,17 @@ test('Windows does not require or display signing controls', () => {
   assert.equal(ui.canApply(v), true);
   assert.equal(ui.renderFeatures(v).includes('native-signing-identity'), false);
 });
+test('Windows reports incomplete updates and keeps the apply button disabled', () => {
+  const v = fixture();
+  v.status.platform = 'windows';
+  v.status.supportedFeatures = [];
+  Object.assign(v.status.installation, {
+    requiresSigning: false, canInstall: false, canRestore: false, state: 'unsupported',
+    message: 'app.asar 为 0 字节 <MSIX>',
+  });
+  assert.equal(ui.canApply(v), false);
+  assert.match(ui.renderFeatures(v), /app\.asar 为 0 字节 &lt;MSIX&gt;/);
+});
 test('removing the complete selection requires a restorable installation', () => {
   const v = fixture();v.status.selection = v.draft;v.draft = ui.emptySelection();v.identity = '';
   assert.equal(ui.canApply(v), true);

@@ -12,6 +12,9 @@ use uuid::Uuid;
 use super::native::Selection;
 use super::{asar, assets::{self, Resources}, pe, rules, Status};
 
+mod registration;
+pub(crate) use registration::{registered_package, RegisteredPackage};
+
 const FILES: [&str; 2] = ["claude.exe", "resources/app.asar"];
 const RENDERER: &str = "resources/ion-dist/assets/v1";
 const CATALOGS: &str = "resources/ion-dist/i18n";
@@ -227,6 +230,9 @@ fn verify_pair(app: &Path, scope: Scope) -> Result<Selection> {
     let mut selection = asar::rules_selection(&app.join(FILES[1]), PLATFORM)?;
     let headers = pe::inspect_archives(&app.join(FILES[0]))?;
     let packed = headers.contains_key(assets::PACKED);
+    if packed && scope == Scope::App && selection.is_empty() {
+        asar::validate_rules(&app.join(FILES[1]), PLATFORM)?;
+    }
     for (relative, expected) in headers {
         let path = app.join(&relative);
         plain(&path, false)?;
@@ -247,6 +253,14 @@ fn verify_pair(app: &Path, scope: Scope) -> Result<Selection> {
         fast.unwrap_or(false) == selection.fast_mode_status,
         "Fast 原生开关与主进程映射不一致"
     );
+    if packed {
+        let (_, lookup) = resources.fast_model_lookup()?.context("未找到 Fast 模型查找入口")?;
+        let installed = rules::fast_model_lookup_installed(&lookup)?;
+        ensure!(!installed || selection.fast_mode_status, "Fast 模型查找与主进程映射不一致");
+        if !installed && scope == Scope::App {
+            rules::patch_fast_model_lookup(&lookup)?;
+        }
+    }
     let chinese = language.as_deref().map(rules::language_installed).transpose()?;
     selection.chinese = chinese.unwrap_or(false);
     ensure!(
@@ -362,20 +376,42 @@ fn version_tuple(version: &str) -> Option<[u64; 3]> {
 }
 
 impl Installation {
-    fn standard() -> Result<Option<Self>> {
-        let text = powershell("$ErrorActionPreference='Stop'; Get-AppxPackage -Name Claude | Sort-Object Version -Descending | Select-Object -First 1 @{n='root';e={$_.InstallLocation}},@{n='version';e={$_.Version.ToString()}} | ConvertTo-Json -Compress")?;
-        if text.is_empty() {
-            return Ok(None);
-        }
-        let package: serde_json::Value = serde_json::from_str(&text)?;
-        let root = PathBuf::from(package["root"].as_str().context("包路径缺失")?);
-        let app = registered_package_app(&root)?;
-        Ok(Some(Self {
-            app,
+    fn registered(root: &Path, version: &str) -> Result<Self> {
+        Ok(Self {
+            app: registered_package_app(root)?,
             store: configuration()?,
-            version: normalize_version(package["version"].as_str().context("包版本缺失")?)?,
+            version: normalize_version(version)?,
             elevated: true,
-        }))
+        })
+    }
+
+    fn standard() -> Result<Option<Self>> {
+        let Some(package) = registered_package()? else { return Ok(None) };
+        if let Some(issue) = package.issue {
+            bail!("{issue}");
+        }
+        Self::registered(&package.root, &package.version).map(Some)
+    }
+
+    fn target_id(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(self.app.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+        hash.update(self.version.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+
+    fn ensure_current(&self) -> Result<()> {
+        if self.elevated {
+            let current = Self::standard()?.context("Claude Desktop 注册已变化，请重新扫描")?;
+            ensure!(
+                current.app == self.app && current.version == self.version,
+                "Claude Desktop 在操作期间已更新，请重新扫描"
+            );
+        } else {
+            self.check_resources()?;
+        }
+        Ok(())
     }
 
     fn copy(app: &Path, store: &Path) -> Result<Self> {
@@ -389,9 +425,10 @@ impl Installation {
                 );
             }
         }
-        if let Some(installed) = Self::standard()? {
+        if let Some(package) = registered_package()? {
+            let installed = registered_package_app(&package.root)?;
             ensure!(
-                app != installed.app && !app.starts_with(&installed.app),
+                app != installed && !app.starts_with(&installed),
                 "探针不允许操作已安装的 Desktop"
             );
         }
@@ -578,6 +615,7 @@ impl Installation {
     /// restore 为真时目标是 baseline，否则是 modified；目标为 None 表示该文件应消失
     fn replace(&self, record: &Record, source: &Path, restore: bool) -> Result<()> {
         ensure!(!running(&self.app)?, "Claude Desktop 正在运行，请先退出");
+        self.ensure_current()?;
         ensure!(self.owned(record)?, "Desktop 已被外部更新或修改，拒绝替换");
         self.clear_siblings(record)?;
         let entries = record.entries();
@@ -597,6 +635,7 @@ impl Installation {
                 .with_context(|| format!("准备 {}", entry.path))?;
             ensure!(digest(&new)? == *expected, "替换副本哈希不一致");
         }
+        self.ensure_current()?;
         ensure!(
             !running(&self.app)? && self.owned(record)?,
             "替换前应用状态发生变化"
@@ -665,16 +704,20 @@ impl Installation {
         s.app_path = self.app.display().to_string();
         s.desktop_version = Some(self.version.clone());
         s.running = running(&self.app)?;
+        if let Err(error) = self.check_resources() {
+            s.state = "unsupported".into();
+            s.message = format!("{error:#}");
+            return Ok(s);
+        }
         let record = self.record()?;
-        let package_update = match record.as_ref() {
-            Some(record) if self.is_package_update(record) => {
-                self.verify_backup(record)?;
-                true
-            }
-            _ => false,
-        };
+        let package_update = record.as_ref().is_some_and(|r| self.is_package_update(r));
         if let Some(record) = record.filter(|_| !package_update) {
             s.backup_path = Some(self.baseline(&record).display().to_string());
+            if record.version != self.version || record.target != self.app {
+                s.state = "changed".into();
+                s.message = "Claude Desktop 注册版本或路径与安装记录不一致，请核对更新状态".into();
+                return Ok(s);
+            }
             if record.phase != "restored" {
                 if !self.owned(&record)? {
                     s.state = "changed".into();
@@ -755,8 +798,12 @@ impl Installation {
                 .replace('\\', "/"))
         };
         if selection.fast_mode_status {
-            let (path, _) = resources.fast_state()?.context("未找到 Fast 状态入口")?;
-            files.push(relative(&resources.path(&path))?);
+            let (state, _) = resources.fast_state()?.context("未找到 Fast 状态入口")?;
+            let (lookup, _) = resources.fast_model_lookup()?.context("未找到 Fast 模型查找入口")?;
+            files.push(relative(&resources.path(&state))?);
+            if lookup != state {
+                files.push(relative(&resources.path(&lookup))?);
+            }
         }
         if selection.chinese {
             let (path, _) = resources.language()?.context("未找到语言入口")?;
@@ -798,16 +845,24 @@ impl Installation {
         if selection.is_empty() {
             return self.restore_locked();
         }
+        self.check_resources()?;
+        ensure!(
+            !selection.prewarm || !asar::builtin_prewarm(&self.app.join(FILES[1]))?,
+            "当前 Desktop 已内置预热，请取消预热选择并重新扫描"
+        );
         if selection.fast_mode_status {
             ensure!(
                 !legacy_fast_patch(&self.app.join(RENDERER))?,
                 "Fast Mode 页的 renderer 补丁还在，请先还原后再安装原生开关"
             );
         }
-        if let Some(record) = self.record()? {
-            if self.is_package_update(&record) {
-                self.verify_backup(&record)?;
-            } else if record.phase == "installed" && self.owned(&record)? {
+        // 新包使用独立官方基线，旧包的备份仅用于原来的安装路径。
+        if let Some(record) = self.record()?.filter(|r| !self.is_package_update(r)) {
+            ensure!(
+                record.target == self.app && record.version == self.version,
+                "Claude Desktop 注册版本或路径与安装记录不一致，请核对更新状态"
+            );
+            if record.phase == "installed" && self.owned(&record)? {
                 if verify_pair(&self.app, Scope::App)? == selection
                     && !Resources::open(&self.app)?.catalogs_need_upgrade()?
                     && !fast_upgrade_needed(&self.app, selection)?
@@ -867,6 +922,7 @@ impl Installation {
         }
         record.files = Some(entries);
         record.modified = hashes(&stage)?;
+        self.ensure_current()?;
         self.save(&record)?;
         record.phase = "installing".into();
         self.save(&record)?;
@@ -915,11 +971,22 @@ impl Installation {
         self.restore_locked()
     }
 
+    fn restore_record(&self) -> Result<Record> {
+        let record = self.record()?.context("没有可还原的 Windows 安装记录")?;
+        ensure!(
+            record.target == self.app && record.version == self.version,
+            "备份属于其他版本或安装目录，不能还原到当前 Claude Desktop"
+        );
+        Ok(record)
+    }
+
     fn restore_locked(&self) -> Result<String> {
         ensure!(!running(&self.app)?, "Claude Desktop 正在运行，请先退出");
-        let mut record = self.record()?.context("没有可还原的 Windows 安装记录")?;
+        self.check_resources()?;
+        let mut record = self.restore_record()?;
         ensure!(self.owned(&record)?, "Desktop 已被外部更新或修改，拒绝覆盖");
         self.verify_backup(&record)?;
+        self.ensure_current()?;
         self.clear_siblings(&record)?;
         record.phase = "restoring".into();
         self.save(&record)?;
@@ -949,20 +1016,30 @@ fn empty_status() -> Status {
 }
 
 pub fn status() -> Result<Status> {
-    match Installation::standard()? {
-        Some(i) => i.status(),
-        None => Ok(empty_status()),
+    let Some(package) = registered_package()? else { return Ok(empty_status()) };
+    if let Some(issue) = package.issue {
+        return Ok(Status {
+            app_path: package.root.join("app").display().to_string(),
+            desktop_version: Some(package.version),
+            state: "unsupported".into(),
+            message: issue,
+            ..empty_status()
+        });
     }
+    Installation::registered(&package.root, &package.version)?.status()
 }
 
-pub(super) fn selection_at() -> Result<Selection> {
-    match Installation::standard()? {
-        Some(i) => i.selection_at(),
-        None => Ok(Selection::default()),
-    }
+pub(super) fn native_features(status: &Status) -> Result<(Selection, bool)> {
+    // 复用状态检查对应的包，避免更新中途第二次查询读到另一个版本。
+    let app = Path::new(&status.app_path);
+    let selection = if status.state == "available" {
+        Selection::default()
+    } else {
+        verify_pair(app, Scope::App)?
+    };
+    Ok((selection, asar::builtin_prewarm(&app.join(FILES[1]))?))
 }
 
-/// 提权进程只收功能位和请求号，不接受任何路径参数
 fn encode(selection: Selection) -> u8 {
     selection.mask() | (u8::from(selection.chinese) << 4)
 }
@@ -977,15 +1054,16 @@ fn decode(bits: u8) -> Selection {
     }
 }
 
-fn elevate(mode: &str) -> Result<String> {
-    let install = Installation::standard()?.context("未找到 Claude Desktop")?;
+// 提权进程独立查询注册目录，只用目标摘要核对提权期间是否发生更新。
+fn elevate(install: &Installation, mode: &str) -> Result<String> {
     ensure!(!running(&install.app)?, "Claude Desktop 正在运行，请先退出");
     let store = configuration()?;
     safe_directory(&store)?;
     let request = Uuid::new_v4();
     let output = store.join(format!("result-{request}.json"));
     let exe = std::env::current_exe()?;
-    let script=format!("$ErrorActionPreference='Stop'; $p=Start-Process -FilePath {} -ArgumentList '{FLAG}','{mode}','{request}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",quote(&exe));
+    let target = install.target_id();
+    let script=format!("$ErrorActionPreference='Stop'; $p=Start-Process -FilePath {} -ArgumentList '{FLAG}','{mode}','{request}','{target}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode",quote(&exe));
     let launched = powershell(&script);
     if !output.exists() {
         launched.context("管理员操作被取消或未完成")?;
@@ -1000,24 +1078,26 @@ fn elevate(mode: &str) -> Result<String> {
 
 // 电脑操作页的安装只加这一项，已装的其他功能保留
 pub fn install(_identity: &str) -> Result<String> {
-    apply(
-        "",
-        Selection {
-            computer_use: true,
-            ..selection_at()?
-        },
-    )
+    let install = Installation::standard()?.context("未找到 Claude Desktop")?;
+    let selection = Selection {
+        computer_use: true,
+        ..install.selection_at()?
+    };
+    elevate(&install, &format!("apply-{}", encode(selection)))
 }
 
 pub fn apply(_identity: &str, selection: Selection) -> Result<String> {
     if selection.is_empty() {
-        return elevate("restore");
+        return restore();
     }
-    elevate(&format!("apply-{}", encode(selection)))
+    let install = Installation::standard()?.context("未找到 Claude Desktop")?;
+    elevate(&install, &format!("apply-{}", encode(selection)))
 }
 
 pub fn restore() -> Result<String> {
-    elevate("restore")
+    let install = Installation::standard()?.context("未找到 Claude Desktop")?;
+    install.restore_record()?;
+    elevate(&install, "restore")
 }
 
 pub fn elevated_entry() -> Option<i32> {
@@ -1027,10 +1107,11 @@ pub fn elevated_entry() -> Option<i32> {
     }
     Some(
         (|| -> Result<i32> {
-            ensure!(args.len() == 3, "提权参数无效");
+            ensure!(args.len() == 4, "提权参数无效");
             let request = Uuid::parse_str(&args[2])?;
             let operation = (|| -> Result<String> {
                 let install = Installation::standard()?.context("未找到 Claude Desktop")?;
+                ensure!(install.target_id() == args[3], "Claude Desktop 在提权期间已更新，请重新扫描");
                 match args[1].as_str() {
                     "restore" => install.restore(),
                     "fast-on" => install.apply_packed_fast(true),
@@ -1072,7 +1153,18 @@ pub fn status_copy(app: &Path, store: &Path) -> Result<Status> {
 }
 
 fn fast_upgrade_needed(app: &Path, selection: Selection) -> Result<bool> {
-    Ok(selection.fast_mode_status && asar::fast_upgrade_needed(&app.join(FILES[1]), PLATFORM)?)
+    if !selection.fast_mode_status {
+        return Ok(false);
+    }
+    if asar::fast_upgrade_needed(&app.join(FILES[1]), PLATFORM)? {
+        return Ok(true);
+    }
+    let mut resources = Resources::open(app)?;
+    if !resources.packed() {
+        return Ok(false);
+    }
+    let (_, source) = resources.fast_model_lookup()?.context("未找到 Fast 模型查找入口")?;
+    Ok(!rules::fast_model_lookup_installed(&source)?)
 }
 
 pub(crate) fn packed_fast_state(app: &Path) -> Result<Option<bool>> {
@@ -1090,7 +1182,7 @@ pub(crate) fn set_packed_fast(enabled: bool) -> Result<String> {
     if install.packed_fast_change(enabled)?.is_none() {
         return Ok(fast_unchanged(enabled).into());
     }
-    elevate(if enabled { "fast-on" } else { "fast-off" })
+    elevate(&install, if enabled { "fast-on" } else { "fast-off" })
 }
 pub fn install_copy(app: &Path, store: &Path, _identity: &str) -> Result<String> {
     let install = Installation::copy(app, store)?;
@@ -1331,6 +1423,7 @@ mod tests {
         let before: Vec<_> = files.iter().map(|f| digest(&app.join(f)).unwrap()).collect();
         let installation = Installation::copy(&app, store.path()).unwrap();
         let packed = Resources::open(&app).unwrap().packed();
+        let builtin = asar::builtin_prewarm(&app.join(FILES[1])).unwrap();
         let computer_use = Selection {
             computer_use: true,
             ..Default::default()
@@ -1338,7 +1431,7 @@ mod tests {
         let full = Selection {
             computer_use: true,
             chinese: true,
-            prewarm: true,
+            prewarm: !builtin,
             fast_mode_status: true,
             simulators: true,
         };
@@ -1368,6 +1461,11 @@ mod tests {
             let status = installation.status().unwrap();
             assert_eq!(status.state, "installed");
             assert!(status.can_install, "已装状态必须允许换组合");
+            if builtin && selection == full {
+                assert_eq!(native_features(&status).unwrap(), (full, true));
+                assert!(installation.apply(Selection { prewarm: true, ..full }).is_err());
+                assert_eq!(installation.selection_at().unwrap(), full);
+            }
             if packed && selection == full {
                 assert_eq!(packed_fast_state(&app).unwrap(), Some(true));
                 assert_eq!(installation.packed_fast_change(true).unwrap(), None);

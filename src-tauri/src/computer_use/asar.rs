@@ -290,12 +290,9 @@ impl Archive {
     }
 
     fn builtin_prewarm(&mut self, sessions: &str) -> Result<bool> {
-        if !sessions.contains("{forSpare:!0}") { return Ok(false); }
         let Some(helper) = rules::prewarm_helper(sessions)? else { return Ok(false); };
-        if !helper.for_spare { return Ok(false); }
         let source = self.source(&[".vite", "build", &helper.file])?;
-        rules::validate_builtin_spare(std::str::from_utf8(&source)?, &helper.export)?;
-        Ok(true)
+        rules::builtin_prewarm(std::str::from_utf8(&source)?, &helper)
     }
 
     fn prewarm_gate(&mut self, name: String, sessions: String) -> Result<(String, String)> {
@@ -323,11 +320,15 @@ pub(super) fn header_hash(path: &Path) -> Result<String> {
 
 const PREWARM_MARKER: &str = "async sparePrewarmSupport(){";
 
-#[cfg(target_os = "macos")]
 pub(super) fn builtin_prewarm(path: &Path) -> Result<bool> {
     let mut archive = Archive::open(path)?;
     let (_, sessions) = archive.locate_prewarm()?;
     archive.builtin_prewarm(&sessions)
+}
+
+fn require_acknowledgement(platform: rules::Platform, builtin: bool, sessions: &str) -> bool {
+    platform == rules::Platform::MacosNative
+        || platform == rules::Platform::Windows && (builtin || rules::has_acknowledgement(sessions))
 }
 
 /// 规则路径：结构化锚点现场识别，不需要逐版本记录
@@ -339,6 +340,7 @@ pub(super) fn rules_selection(
     let (_, main) = archive.locate_main()?;
     let mask = rules::main_mask(&main, platform)?;
     let (name, prewarm) = archive.locate_prewarm()?;
+    let builtin = archive.builtin_prewarm(&prewarm)?;
     let start = rules::fast_start_installed(&prewarm)?;
     ensure!(
         start != Some(true) || mask & rules::FAST_STATUS != 0,
@@ -352,14 +354,16 @@ pub(super) fn rules_selection(
         );
         let gateway = rules::gateway_installed(&prewarm)?;
         ensure!(!gateway || env, "Fast 网关设置缺少本机环境支持");
-        if platform == rules::Platform::MacosNative {
+        if platform == rules::Platform::MacosNative || builtin {
             ensure!(start.is_some(), "未识别 Fast 会话启动设置");
             ensure!(env == gateway && (!gateway || start == Some(true)), "Fast 原生补丁不完整");
+        }
+        if require_acknowledgement(platform, builtin, &prewarm) {
             ensure!(!rules::acknowledgement_installed(&prewarm)? || gateway, "Fast 切换回执缺少网关设置");
         }
     }
     let uses_rollout = rules::prewarm_uses_rollout(&prewarm)?;
-    let prewarm_installed = if archive.builtin_prewarm(&prewarm)? {
+    let prewarm_installed = if builtin {
         false
     } else {
         let claim = archive.prewarm_claim(&prewarm)?;
@@ -390,24 +394,25 @@ pub(super) fn fast_upgrade_needed(path: &Path, platform: rules::Platform) -> Res
         return Ok(false);
     }
     let (_, sessions) = archive.locate_prewarm()?;
+    let builtin = archive.builtin_prewarm(&sessions)?;
     Ok(rules::fast_main_upgrade_needed(&main)?
         || rules::fast_start_installed(&sessions)? == Some(false)
-        || platform == rules::Platform::MacosNative && !rules::acknowledgement_installed(&sessions)?
+        || require_acknowledgement(platform, builtin, &sessions) && !rules::acknowledgement_installed(&sessions)?
         || platform.native_fast()
             && (!rules::fast_environment_installed(&main)? || !rules::gateway_installed(&sessions)?))
 }
 
-fn fast_sessions(source: &str, platform: rules::Platform) -> Result<String> {
+fn fast_sessions(source: &str, platform: rules::Platform, builtin: bool) -> Result<String> {
     let mut out = match rules::fast_start_installed(source)? {
         Some(false) => rules::patch_fast_start(source)?,
-        None if platform != rules::Platform::MacosNative => source.to_owned(),
+        None if platform != rules::Platform::MacosNative && !(builtin && platform.native_fast()) => source.to_owned(),
         _ => anyhow::bail!("Fast 启动设置入口缺失或已修改"),
     };
     if platform.native_fast() {
         out = rules::patch_remote_fast(&out)?;
         out = rules::patch_gateway(&out)?;
     }
-    if platform == rules::Platform::MacosNative {
+    if require_acknowledgement(platform, builtin, source) {
         out = rules::patch_acknowledgement(&out)?;
     }
     Ok(out)
@@ -425,9 +430,10 @@ pub(super) fn patch_with_rules(
     );
     let mut archive = Archive::open(path)?;
     let (session_name, prewarm) = archive.locate_prewarm()?;
-    ensure!(!selection.prewarm || !archive.builtin_prewarm(&prewarm)?, "预热已由 Desktop 管理");
+    let builtin = archive.builtin_prewarm(&prewarm)?;
+    ensure!(!selection.prewarm || !builtin, "预热已由 Desktop 管理");
     let fast = (mask & rules::FAST_STATUS != 0)
-        .then(|| fast_sessions(&prewarm, platform)).transpose()?;
+        .then(|| fast_sessions(&prewarm, platform, builtin)).transpose()?;
     let main_mask = if rules::prewarm_uses_rollout(&prewarm)? { mask } else { mask & !rules::PREWARM };
     drop(archive);
     if main_mask != 0 {
@@ -453,7 +459,7 @@ pub(super) fn patch_with_rules(
         let mut archive = Archive::open(path)?;
         let (name, sessions) = archive.locate_prewarm()?;
         ensure!(name == session_name, "Fast 会话模块在安装时发生变化");
-        let modified = if sessions == prewarm { modified } else { fast_sessions(&sessions, platform)? };
+        let modified = if sessions == prewarm { modified } else { fast_sessions(&sessions, platform, builtin)? };
         if modified != sessions {
             replace_entry(path, archive, &name, modified.as_bytes())?;
         }
@@ -465,17 +471,17 @@ pub(super) fn patch_with_rules(
     Ok(hash(&Archive::open(path)?.raw_header))
 }
 
-#[cfg(target_os = "macos")]
 pub(super) fn validate_rules(path: &Path, platform: rules::Platform) -> Result<()> {
     let mut archive = Archive::open(path)?;
     let (_, main) = archive.locate_main()?;
     if rules::main_mask(&main, platform)? == 0 {
         let (name, prewarm) = archive.locate_prewarm()?;
+        let builtin = archive.builtin_prewarm(&prewarm)?;
         let mask = platform.supported();
-        let mask = if rules::prewarm_uses_rollout(&prewarm)? { mask } else { mask & !rules::PREWARM };
+        let mask = if !builtin && rules::prewarm_uses_rollout(&prewarm)? { mask } else { mask & !rules::PREWARM };
         rules::patch_main(&main, platform, mask)?;
-        fast_sessions(&prewarm, platform)?;
-        if archive.builtin_prewarm(&prewarm)? { return Ok(()); }
+        fast_sessions(&prewarm, platform, builtin)?;
+        if builtin { return Ok(()); }
         if let Some((_, source)) = archive.prewarm_claim(&prewarm)? {
             if !rules::prewarm_claim_installed(&source)? { rules::patch_prewarm_claim(&source)?; }
         }
@@ -1189,6 +1195,57 @@ mod tests {
         r#"return t.blocked(n)?{refused:"org_launcher"}:{refused:void 0,orgLauncher:n}}"#,
         "exports.backgroundStartSupport=n;"
     );
+
+    #[test]
+    fn windows_builtin_prewarm_keeps_desktop_claim_logic_and_requires_fast_acknowledgement() {
+        use rules::fast_fixture::{ACKNOWLEDGEMENT, ENVIRONMENT, GATEWAY, MODELS, SESSIONS};
+        let platform = rules::Platform::Windows;
+        let main = format!("{RULES_MAIN}{MODELS}{ENVIRONMENT}");
+        let helper = concat!(
+            "async function launch({onHost:h=!1}={}){",
+            r#"if(p.host().type!=="1p"&&(h||!await ready()))return{refused:"third_party"};"#,
+            r#"if(!h&&await mode.blocked())return{refused:"code_mode"};"#,
+            r#"let v;try{v=await org.read()}catch{return{refused:"org_launcher"}}"#,
+            r#"return org.blocked(v)?{refused:"org_launcher"}:{refused:void 0,orgLauncher:v}}"#,
+            "async function ready(){return await p.host().holdsCredentialForStart()&&",
+            r#"await p.cli.isResolvedCliAtLeast("2.1.347-dev.20261211.t232432")}exports.t=launch;"#
+        );
+        let prewarm = DELEGATED_PREWARM
+            .replace("bg.backgroundStartSupport()", "bg.t()")
+            .replace("bootModel:spare.bootModel", "bootModel:spare.bootModel,bootEnv:previous.env");
+        let spawn = "spawnSessionQuery(e,n,r,i,a,o=[],s=[],c=[],l,u,d){using f=span();return i}";
+        let sessions = format!("{prewarm}{spawn}{SESSIONS}{GATEWAY}{ACKNOWLEDGEMENT}")
+            .replace("delete env[U.E],", "delete env[U.E],delete env[U.F],");
+        let make = |source: &str| fixture(&[
+            ("index.main.js", &main), ("index.sessions.js", source), ("index.helper-renamed.js", helper),
+        ]);
+        let (_dir, path) = make(&sessions);
+        let initial = fs::read(&path).unwrap();
+        assert!(builtin_prewarm(&path).unwrap());
+        assert!(rules_selection(&path, platform).unwrap().is_empty());
+        validate_rules(&path, platform).unwrap();
+        let mut selection = super::super::native::Selection {
+            fast_mode_status: true, prewarm: true, ..Default::default()
+        };
+        assert!(patch_with_rules(&path, platform, selection).is_err());
+        assert_eq!(fs::read(&path).unwrap(), initial);
+        selection.prewarm = false;
+        patch_with_rules(&path, platform, selection).unwrap();
+        assert_eq!(rules_selection(&path, platform).unwrap(), selection);
+        assert!(!fast_upgrade_needed(&path, platform).unwrap());
+        let mut archive = Archive::open(&path).unwrap();
+        let (_, result) = archive.locate_prewarm().unwrap();
+        assert!(result.contains(&prewarm));
+        assert!(rules::acknowledgement_installed(&result).unwrap());
+        assert_eq!(archive.source(&[".vite", "build", "index.helper-renamed.js"]).unwrap(), helper.as_bytes());
+        for broken in [sessions.replace(ACKNOWLEDGEMENT, ""), sessions.replace(spawn, ""), sessions.replace("env[U.F]", "other[U.F]")] {
+            let (_dir, failed) = make(&broken);
+            let before = fs::read(&failed).unwrap();
+            assert!(validate_rules(&failed, platform).is_err());
+            assert!(patch_with_rules(&failed, platform, selection).is_err());
+            assert_eq!(fs::read(&failed).unwrap(), before);
+        }
+    }
 
     #[test]
     fn delegated_prewarm_classifies_official_packages_and_changes_only_the_helper() {

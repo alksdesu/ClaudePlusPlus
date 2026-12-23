@@ -1073,15 +1073,6 @@ mod imp {
         }
     }
 
-    fn powershell(script: &str) -> Option<String> {
-        let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let output = cmd.output().ok()?;
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        (output.status.success() && !text.is_empty()).then_some(text)
-    }
-
     fn quiet(program: &str, args: &[&str]) -> bool {
         run_checked(program, args).is_ok()
     }
@@ -1095,15 +1086,6 @@ mod imp {
             return Ok(());
         }
         bail!("{program} 退出码 {:?}", output.status.code())
-    }
-
-    /// (version, install root)；WindowsApps 根目录用户态不可列，只能从包注册表问
-    fn msix() -> Option<(String, PathBuf)> {
-        let text = powershell(
-            "Get-AppxPackage -Name Claude | Select-Object -First 1 | ForEach-Object { $_.Version + '|' + $_.InstallLocation }",
-        )?;
-        let (version, path) = text.split_once('|')?;
-        Some((version.to_string(), PathBuf::from(path)))
     }
 
     fn renderer_dir(msix_root: &Path) -> PathBuf {
@@ -1387,17 +1369,41 @@ mod imp {
     }
 
     fn snapshot(cli: Option<&CliInstall>) -> FastModeStatus {
-        let msix = msix();
-        let native_fast = msix.as_ref().is_some_and(|(version, root)| native_fast_target(version, root));
+        package_snapshot(cli, crate::computer_use::registered_package())
+    }
+
+    fn package_snapshot(
+        cli: Option<&CliInstall>,
+        result: Result<Option<crate::computer_use::RegisteredPackage>>,
+    ) -> FastModeStatus {
+        let (package, issue) = match result {
+            Ok(Some(mut package)) => {
+                let issue = package.issue.take();
+                (Some(package), issue)
+            }
+            Ok(None) => (None, None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
+        let native_fast = package.as_ref().is_some_and(|p| native_fast_target(&p.version, &p.root));
+        let supported = package.is_some() && issue.is_none();
+        let renderer = match issue {
+            Some(message) => RendererInfo {
+                native: native_fast,
+                file: None,
+                state: RendererState::Unreadable,
+                missing_anchors: vec![message],
+            },
+            None => renderer_info(package.as_ref().map(|p| p.root.as_path()), native_fast),
+        };
         FastModeStatus {
-            supported: msix.is_some(),
+            supported,
             native_fast,
-            desktop_version: msix.as_ref().map(|(v, _)| v.clone()),
-            msix_path: msix.as_ref().map(|(_, p)| p.clone()),
+            desktop_version: package.as_ref().map(|p| p.version.clone()),
+            msix_path: package.map(|p| p.root),
             cli_version: cli.map(|c| c.version.clone()),
             cli_dir: cli.map(|c| c.exe_dir.clone()),
             wrapper: cli.map(|c| wrapper_state(&c.exe_dir)).unwrap_or(WrapperState::NoCli),
-            renderer: renderer_info(msix.as_ref().map(|(_, p)| p.as_path()), native_fast),
+            renderer,
             settings: load_settings(),
             speed: SpeedStats::default(),
         }
@@ -1405,6 +1411,16 @@ mod imp {
 
     fn status_light() -> FastModeStatus {
         snapshot(current_cli().as_ref())
+    }
+
+    fn require_available(status: &FastModeStatus) -> Result<()> {
+        ensure!(
+            status.supported,
+            "{}",
+            status.renderer.missing_anchors.first().map(String::as_str)
+                .unwrap_or("未找到 Claude Desktop，暂不修改内置 CLI")
+        );
+        Ok(())
     }
 
     /// Inspect live state without adopting installations or writing settings.
@@ -1627,8 +1643,9 @@ mod imp {
     /// 提权子进程入口：只认 apply / restore，结果写文件供主进程读取
     pub fn run_elevated(mode: &str) -> i32 {
         let outcome = (|| -> Result<String> {
-            let (_, root) = msix().context("未找到 Claude Desktop MSIX 包")?;
-            let v1 = renderer_dir(&root);
+            let package = crate::computer_use::require_stable_package()?;
+            ensure!(!native_fast_target(&package.version, &package.root), "Desktop 已改用原生 Fast，请重新检测");
+            let v1 = renderer_dir(&package.root);
             match mode {
                 "apply" => patch_renderer(&v1),
                 "restore" => restore_renderer(&v1).map(|n| format!("已还原 {n} 个 renderer 文件")),
@@ -1753,7 +1770,7 @@ mod imp {
         }
         let cli = current_cli();
         let before = snapshot(cli.as_ref());
-        ensure!(before.supported, "未找到 Claude Desktop，暂不修改内置 CLI");
+        require_available(&before)?;
         if before.native_fast {
             return change_native(true)?.into_report();
         }
@@ -1785,11 +1802,12 @@ mod imp {
         if procs::any_desktop_running() {
             bail!("Claude Desktop 正在运行，请先退出后再还原");
         }
-        if status_light().native_fast {
+        let status = status_light();
+        require_available(&status)?;
+        if status.native_fast {
             return change_native(false)?.into_report();
         }
         let wrapper = restore_all_cli().map(|n| format!("已还原 {n} 个版本目录的官方 CLI"));
-        let status = status_light();
         let renderer = if status.renderer.native {
             Ok(NATIVE_NOTE.to_string())
         } else if matches!(status.renderer.state, RendererState::Patched | RendererState::Outdated)
@@ -2446,6 +2464,24 @@ mod imp {
             for name in [".verified", ".payload"] {
                 assert_eq!(fs::read(dir.join(name)).unwrap(), b"marker");
             }
+        }
+
+        #[test]
+        fn pending_msix_registration_blocks_repairs_and_reports_the_cause() {
+            let issue = "app.asar 为 0 字节";
+            let status = package_snapshot(None, Ok(Some(crate::computer_use::RegisteredPackage {
+                version: "19.56994.1.0".into(),
+                root: PathBuf::from(r"C:\WindowsApps\Claude_fixture"),
+                issue: Some(issue.into()),
+            })));
+            assert!(status.native_fast);
+            assert!(!status.supported);
+            assert_eq!(status.desktop_version.as_deref(), Some("19.56994.1.0"));
+            assert_eq!(status.renderer.state, RendererState::Unreadable);
+            assert_eq!(require_available(&status).unwrap_err().to_string(), issue);
+            assert!(!needs_native_repair(&status));
+            let missing = package_snapshot(None, Err(anyhow::anyhow!("MSIX unavailable")));
+            assert_eq!(require_available(&missing).unwrap_err().to_string(), "MSIX unavailable");
         }
 
         #[test]

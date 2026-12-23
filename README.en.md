@@ -64,7 +64,7 @@ Claude++ follows [Anthropic’s gateway guidance](https://code.claude.com/docs/e
 
 Desktop builds with native Fast support run the bundled CLI directly. Older builds still use a launcher. On macOS, turning Fast off saves that choice in the session. Turning it back on lets the session follow Desktop preferences again. Migration checks the old launcher and prompt records. On macOS, it covers older versions and published slots in both profiles, migrating them together. Unfamiliar copies are preserved for review. Restart Desktop and select Fast in the model menu. Check the Fast Mode page for counts of unique replies, including Fable 5.2, or inspect a reply’s `usage.speed` for `fast` or `standard`.
 
-On macOS, the Desktop 内置 label means Desktop manages CLI prewarming itself. Claude++ leaves the credential, CLI version and workspace checks in place.
+On Windows and macOS, the Desktop 内置 label means Desktop manages CLI prewarming itself. Claude++ leaves the credential, CLI version and workspace checks in place.
 
 ## Desktop session save errors
 
@@ -96,7 +96,7 @@ Always package with `npx tauri build`: an exe from plain `cargo build` loads the
 
 0.5.14 discovers modern `%LOCALAPPDATA%\Claude-Data\claude_<publisher>\` profiles alongside legacy `Claude-3p` / `Claude` roots. Session discovery, storage unification, Fast wrappers and prompt blocking share these roots; the watcher attaches profiles created after startup.
 
-Validated against Desktop `18.35363.2.0` and bundled CLI `2.1.335`, including native feature combinations, ASAR integrity and prompt edits. The extracted prewarm function and shared exports are matched structurally while preserving organization policy and launcher checks. See [Windows compatibility validation](docs/windows-compatibility.md) for reproducible checks.
+Validated native feature combinations, the Fast toggle, built-in prewarming detection and prompt restoration on copies of Windows Desktop `19.56994.1.0` and bundled CLI `2.1.355`. If resources are empty, package registration is incomplete or the Cowork service points to a different version, finish the Windows app update and rescan. See [Windows compatibility validation](docs/windows-compatibility.md) for reproducible checks.
 
 ## Disclaimer
 
